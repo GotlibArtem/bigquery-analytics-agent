@@ -1,0 +1,23 @@
+# Prototype access map: user -> brand scope.
+# Production: Firestore `access/{user_id}`, synced from IdP groups.
+# Identity comes from the `--user` CLI flag, never from the chat.
+#
+# brands: "*" means all brands (CEO). Brand names must match products.brand exactly.
+
+users:
+  ceo:
+    display_name: "CEO"
+    brands: "*"
+
+  apparel_manager:
+    display_name: "Apparel brand manager"
+    brands: ["Calvin Klein", "Levi's"]
+
+  outdoor_manager:
+    display_name: "Outdoor brand manager"
+    brands: ["Columbia", "The North Face"]
+
+  # Small brand (~20 buyers): demonstrates the small-group suppression rule.
+  niche_manager:
+    display_name: "Niche brand manager"
+    brands: ["DC Shoes"]

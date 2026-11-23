@@ -1,0 +1,35 @@
+# Default business metric definitions (client: no company-wide definitions exist).
+# The agent states the definitions it used in every answer; users can override
+# them for the session ("count returned items as revenue too").
+# Time: calendar quarters, UTC.
+
+metrics:
+  revenue:
+    definition: "Sum of order_items.sale_price, excluding items with status Cancelled or Returned."
+    sql_hint: "SUM(sale_price) WHERE status NOT IN ('Cancelled', 'Returned')"
+
+  orders:
+    definition: "Count of distinct orders with at least one in-scope item, excluding Cancelled orders."
+    sql_hint: "COUNT(DISTINCT order_id) WHERE status != 'Cancelled'"
+
+  average_order_value:
+    definition: "Revenue divided by number of orders (same exclusions as revenue)."
+    sql_hint: "revenue / COUNT(DISTINCT order_id)"
+
+  active_customer:
+    definition: "Customer with at least one non-cancelled, non-returned purchase in the period."
+    sql_hint: "COUNT(DISTINCT customer_key)"
+
+  churned_customer:
+    definition: "Customer whose last purchase is more than 90 days before the end of the period."
+    sql_hint: "MAX(created_at) < period_end - INTERVAL 90 DAY"
+    parameters:
+      window_days: 90
+
+  return_rate:
+    definition: "Returned items divided by delivered or returned items."
+    sql_hint: "COUNTIF(status = 'Returned') / COUNTIF(status IN ('Complete', 'Returned'))"
+
+time:
+  timezone: "UTC"
+  quarters: "calendar"   # Q1 = Jan-Mar

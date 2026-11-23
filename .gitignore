@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Secrets and local config
+.env
+*.key.json
+
+# Runtime state
+logs/*
+!logs/.gitkeep
+*.sqlite
+*.sqlite3
+*.db
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Personal working notes (not part of the submission)
+docs/_design.ru.md
+
+# Assignment text from the client (not ours to publish)
+task.md
