@@ -15,6 +15,7 @@ dependencies = [
     "pyyaml>=6.0",
     "typer>=0.15",
     "rich>=13.9",
+    "requests>=2.32",
 ]
 
 [project.scripts]
@@ -43,8 +44,6 @@ markers = ["integration: needs real BigQuery / Gemini credentials"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-# TODO(stage 3): remove — the provided client is rewritten with dry-run, limits and retries.
-extend-exclude = ["src/analytics_agent/data/bq_client.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
