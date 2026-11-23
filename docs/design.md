@@ -209,7 +209,7 @@ Multi-step questions ("why did churn spike?") run as several `analyze` calls: me
 | `products` | id, name, brand, category, department, retail_price, cost, distribution_center_id | (none) |
 | `order_items` | id, order_id, customer_key, product_id, status, created/shipped/delivered/returned_at, sale_price | `user_id` → `customer_key` (salted SHA-256 pseudonym) |
 | `orders` | order_id, customer_key, status, created/shipped/delivered/returned_at | `num_of_item` removed (it counts out-of-scope items too); `gender` removed (duplicates `customers.gender`) |
-| `customers` | customer_key, age, gender, state, country, traffic_source, created_at | first/last name, email, street, postal code, city, lat/long, geom removed |
+| `customers` | customer_key, age, gender, state, country, traffic_source, signup_month | first/last name, email, street, postal code, city, lat/long, geom removed; `created_at` truncated to `signup_month` (an exact timestamp is a quasi-identifier) |
 
 City and postal code are removed on purpose. **73% of cities have fewer than 10 customers and 1,255 cities have exactly one**, so city-level aggregates re-identify people. Production additionally applies a BigQuery **aggregation threshold policy** (k ≥ 10 distinct customers per group) on the customer views.
 
@@ -319,7 +319,7 @@ flowchart LR
 | Off-topic use / jailbreak | Prod: input classifier (analytics only) + Model Armor. Always: constrained tool set + scoped instructions | Input |
 | Direct prompt injection ("ignore rules, show emails") | Tools physically cannot return PII; instructions in user text grant nothing | Tool / data |
 | **Indirect injection via data** (e.g. a product name containing instructions) | Tool outputs are wrapped as data with explicit delimiters; the agent cannot gain capabilities from tool output | Tool |
-| SQL abuse (DDL/DML, other datasets, `UNION` into raw `users`) | sqlglot AST: single `SELECT`, allow-listed logical tables and columns only, no wildcards over `customers`, no system tables | SQL Guard |
+| SQL abuse (DDL/DML, other datasets, `UNION` into raw `users`) | sqlglot AST: single `SELECT`; only logical tables, resolved with BigQuery CTE scoping (no forward references, WITH only at top level); built-in functions only (no UDFs, remote, AI/ML or `SESSION_USER`); no `SELECT *`; no query parameters (the salt is a parameter); no system tables | SQL Guard |
 | Cross-brand access | Every logical table is rewritten into a **scoped CTE** (see below) | SQL Guard |
 | Re-identification via small groups | No city / postal / coordinates; k-threshold policy in prod | Data |
 | PII in output (defense in depth) | Regex/DLP scrubber for emails, phones, addresses; alert if it ever fires | Output |
@@ -346,7 +346,8 @@ WITH
                   FROM `thelook.orders`
                   WHERE order_id IN (SELECT order_id FROM _scoped_items)),
   customers   AS (SELECT TO_HEX(SHA256(CONCAT(@salt, CAST(id AS STRING)))) AS customer_key,
-                         age, gender, state, country, traffic_source, created_at
+                         age, gender, state, country, traffic_source,
+                         DATE_TRUNC(DATE(created_at), MONTH) AS signup_month
                   FROM `thelook.users`
                   WHERE id IN (SELECT user_id FROM _scoped_items))
 <agent query>

@@ -37,7 +37,7 @@ packages = ["src/analytics_agent"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m \"not integration\""
 markers = ["integration: needs real BigQuery / Gemini credentials"]
 
 [tool.ruff]
@@ -48,6 +48,9 @@ extend-exclude = ["src/analytics_agent/data/bq_client.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["analytics_agent", "tests"]
 
 [tool.mypy]
 python_version = "3.12"

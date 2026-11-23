@@ -3,10 +3,11 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+MIN_SALT_LENGTH = 32
 
 
 class Settings(BaseSettings):
@@ -36,8 +37,7 @@ class Settings(BaseSettings):
     fallback_model: str = "gemini-3.5-flash-lite"
 
     # --- Safety ---
-    pseudonym_salt: SecretStr = SecretStr("")
-    min_group_size: int = 10  # small-group suppression threshold (k)
+    pseudonym_salt: SecretStr = SecretStr("")  # required: validated below, fails closed
 
     # --- Budgets (per user turn) ---
     max_sql_corrections: int = 3
@@ -52,6 +52,17 @@ class Settings(BaseSettings):
     metrics_config: Path = PROJECT_ROOT / "config" / "metrics.yaml"
     db_path: Path = PROJECT_ROOT / "logs" / "agent.sqlite"
     trace_path: Path = PROJECT_ROOT / "logs" / "traces.jsonl"
+
+    @field_validator("pseudonym_salt")
+    @classmethod
+    def salt_is_strong(cls, value: SecretStr) -> SecretStr:
+        # Without a secret salt customer_key = SHA256(user_id) is reversible by brute force.
+        if len(value.get_secret_value()) < MIN_SALT_LENGTH:
+            raise ValueError(
+                f"AGENT_PSEUDONYM_SALT must be at least {MIN_SALT_LENGTH} characters. "
+                'Generate one: python -c "import secrets; print(secrets.token_hex(32))"'
+            )
+        return value
 
 
 @lru_cache

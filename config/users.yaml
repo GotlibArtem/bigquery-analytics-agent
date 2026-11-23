@@ -17,7 +17,7 @@ users:
     display_name: "Outdoor brand manager"
     brands: ["Columbia", "The North Face"]
 
-  # Small brand (~20 buyers): demonstrates the small-group suppression rule.
+  # Small brand (~20 buyers): shows how thin the data gets for a niche scope.
   niche_manager:
     display_name: "Niche brand manager"
     brands: ["DC Shoes"]

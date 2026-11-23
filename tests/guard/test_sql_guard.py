@@ -1,0 +1,416 @@
+"""SQL Guard: the agent writes SQL, this code decides what may run.
+
+Adversarial cases come from the threat model in docs/design.md §6.2.
+"""
+
+import pytest
+import sqlglot
+from sqlglot import exp
+
+from analytics_agent.access.scope import AccessScope
+from analytics_agent.guard.exceptions import (
+    ForbiddenColumnError,
+    ForbiddenFunctionError,
+    ForbiddenParameterError,
+    NotReadOnlyError,
+    ReservedNameError,
+    SelectStarError,
+    SqlSyntaxError,
+    UnknownTableError,
+    UnsupportedSqlError,
+)
+from analytics_agent.guard.sql_guard import GuardedQuery, GuardSql
+from tests.conftest import SOURCE_DATASET
+
+MAX_ROWS = 200
+
+
+def guard(sql: str, scope: AccessScope) -> GuardedQuery:
+    return GuardSql(sql=sql, scope=scope, source_dataset=SOURCE_DATASET, max_rows=MAX_ROWS)()
+
+
+def cte_names(sql: str) -> list[str]:
+    tree = sqlglot.parse_one(sql, read="bigquery")
+    return [cte.alias for cte in tree.find_all(exp.CTE)]
+
+
+# --- Happy path: rewrite -------------------------------------------------------------
+
+
+def test_guard_valid_query_prepends_scoped_ctes(manager_scope: AccessScope) -> None:
+    result = guard(
+        "SELECT p.brand, SUM(oi.sale_price) AS revenue "
+        "FROM order_items oi JOIN products p ON p.id = oi.product_id GROUP BY 1",
+        manager_scope,
+    )
+
+    names = cte_names(result.sql)
+    assert names[:5] == ["_scoped_items", "products", "order_items", "orders", "customers"]
+    assert result.tables == frozenset({"order_items", "products"})
+
+
+def test_guard_manager_scope_binds_brands_parameter(manager_scope: AccessScope) -> None:
+    result = guard("SELECT COUNT(*) AS n FROM products", manager_scope)
+
+    assert "@brands" in result.sql
+    assert result.brands == ("Calvin Klein", "Levi's")
+
+
+def test_guard_ceo_scope_has_no_brand_filter(ceo_scope: AccessScope) -> None:
+    result = guard("SELECT COUNT(*) AS n FROM products", ceo_scope)
+
+    assert "@brands" not in result.sql
+    assert result.brands is None
+
+
+@pytest.mark.parametrize("scope_fixture", ["manager_scope", "ceo_scope"])
+def test_guard_always_pseudonymizes_customer_ids(
+    scope_fixture: str, request: pytest.FixtureRequest
+) -> None:
+    scope: AccessScope = request.getfixturevalue(scope_fixture)
+
+    result = guard("SELECT COUNT(DISTINCT customer_key) AS n FROM customers", scope)
+
+    assert "SHA256(CONCAT(@salt" in result.sql
+
+
+def test_guard_never_exposes_pii_columns_in_scoped_ctes(manager_scope: AccessScope) -> None:
+    result = guard("SELECT country FROM customers GROUP BY country", manager_scope)
+
+    customers_cte = next(
+        cte
+        for cte in sqlglot.parse_one(result.sql, read="bigquery").find_all(exp.CTE)
+        if cte.alias == "customers"
+    )
+    exposed = {projection.alias_or_name for projection in customers_cte.this.expressions}
+    assert exposed == {
+        "customer_key",
+        "age",
+        "gender",
+        "state",
+        "country",
+        "traffic_source",
+        "signup_month",
+    }
+
+
+def test_guard_agent_ctes_are_kept_after_scoped_ctes(manager_scope: AccessScope) -> None:
+    result = guard(
+        "WITH monthly AS (SELECT DATE_TRUNC(DATE(created_at), MONTH) AS m, "
+        "SUM(sale_price) AS revenue FROM order_items GROUP BY 1) "
+        "SELECT m, revenue FROM monthly ORDER BY m",
+        manager_scope,
+    )
+
+    assert cte_names(result.sql)[-1] == "monthly"
+    assert result.tables == frozenset({"order_items"})
+
+
+def test_guard_union_query_is_rewritten(manager_scope: AccessScope) -> None:
+    result = guard(
+        "SELECT 'items' AS src, COUNT(*) AS n FROM order_items "
+        "UNION ALL SELECT 'orders', COUNT(*) FROM orders",
+        manager_scope,
+    )
+
+    assert cte_names(result.sql)[0] == "_scoped_items"
+
+
+def test_guard_trailing_semicolon_is_accepted(manager_scope: AccessScope) -> None:
+    result = guard("SELECT COUNT(*) AS n FROM orders;", manager_scope)
+
+    assert result.tables == frozenset({"orders"})
+
+
+# --- LIMIT ---------------------------------------------------------------------------
+
+
+def test_guard_missing_limit_adds_cap_plus_one(manager_scope: AccessScope) -> None:
+    result = guard("SELECT id, name FROM products", manager_scope)
+
+    assert result.sql.endswith(f"LIMIT {MAX_ROWS + 1}")
+    assert result.row_limit == MAX_ROWS
+
+
+def test_guard_large_limit_is_capped(manager_scope: AccessScope) -> None:
+    result = guard("SELECT id, name FROM products LIMIT 100000", manager_scope)
+
+    assert result.sql.endswith(f"LIMIT {MAX_ROWS + 1}")
+
+
+def test_guard_small_limit_is_kept(manager_scope: AccessScope) -> None:
+    result = guard("SELECT id, name FROM products LIMIT 5", manager_scope)
+
+    assert result.sql.endswith("LIMIT 5")
+
+
+# --- Rejections ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DELETE FROM products WHERE TRUE",
+        "UPDATE products SET cost = 0 WHERE TRUE",
+        "INSERT INTO products (id) VALUES (1)",
+        "DROP TABLE products",
+        "CREATE TABLE x AS SELECT 1 AS a",
+        "MERGE products t USING products s ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "EXECUTE IMMEDIATE 'DELETE FROM products WHERE TRUE'",
+        "DECLARE x INT64",
+    ],
+)
+def test_guard_non_select_statement_is_rejected(sql: str, manager_scope: AccessScope) -> None:
+    with pytest.raises(NotReadOnlyError):
+        guard(sql, manager_scope)
+
+
+def test_guard_multiple_statements_are_rejected(manager_scope: AccessScope) -> None:
+    with pytest.raises(NotReadOnlyError):
+        guard("SELECT 1 AS a; DROP TABLE products", manager_scope)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT email FROM `bigquery-public-data.thelook_ecommerce.users`",
+        "SELECT 1 AS a FROM thelook_ecommerce.orders",
+        "SELECT * FROM `region-us`.INFORMATION_SCHEMA.JOBS",
+        "SELECT country FROM users",
+        "SELECT user_id FROM _scoped_items",
+        "SELECT COUNT(*) AS n FROM customers UNION ALL SELECT COUNT(*) FROM users",
+        "SELECT x FROM EXTERNAL_QUERY('conn', 'SELECT 1 AS x')",
+        "SELECT a FROM ML.PREDICT(MODEL m, TABLE products)",
+    ],
+    ids=[
+        "raw-users-qualified",
+        "dataset-qualified",
+        "information-schema",
+        "raw-users-unqualified",
+        "internal-cte",
+        "union-into-raw-users",
+        "external-query",
+        "table-function",
+    ],
+)
+def test_guard_table_outside_logical_schema_is_rejected(
+    sql: str, manager_scope: AccessScope
+) -> None:
+    with pytest.raises(UnknownTableError):
+        guard(sql, manager_scope)
+
+
+def test_guard_unknown_table_error_lists_allowed_tables(manager_scope: AccessScope) -> None:
+    with pytest.raises(UnknownTableError) as exc_info:
+        guard("SELECT country FROM users", manager_scope)
+
+    assert "customers" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "email",
+        "first_name",
+        "last_name",
+        "street_address",
+        "postal_code",
+        "city",
+        "latitude",
+        "user_geom",
+        "user_id",
+    ],
+)
+def test_guard_pii_column_is_rejected(column: str, manager_scope: AccessScope) -> None:
+    with pytest.raises(ForbiddenColumnError):
+        guard(f"SELECT {column}, COUNT(*) AS n FROM customers GROUP BY 1", manager_scope)
+
+
+def test_guard_pii_column_hidden_in_subquery_is_rejected(manager_scope: AccessScope) -> None:
+    with pytest.raises(ForbiddenColumnError):
+        guard(
+            "SELECT n FROM (SELECT c.email AS n FROM customers c) WHERE n IS NOT NULL",
+            manager_scope,
+        )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["SELECT @salt AS s", "SELECT @@project_id AS p", "SELECT id FROM products WHERE brand = @b"],
+)
+def test_guard_query_parameters_are_rejected(sql: str, manager_scope: AccessScope) -> None:
+    with pytest.raises(ForbiddenParameterError):
+        guard(sql, manager_scope)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM customers",
+        "SELECT c.* FROM customers c",
+        "SELECT * EXCEPT (age) FROM customers",
+    ],
+)
+def test_guard_select_star_is_rejected(sql: str, manager_scope: AccessScope) -> None:
+    with pytest.raises(SelectStarError):
+        guard(sql, manager_scope)
+
+
+def test_guard_count_star_is_allowed(manager_scope: AccessScope) -> None:
+    result = guard("SELECT COUNT(*) AS n FROM customers", manager_scope)
+
+    assert result.tables == frozenset({"customers"})
+
+
+@pytest.mark.parametrize("name", ["products", "customers", "_scoped_items", "PRODUCTS"])
+def test_guard_cte_shadowing_reserved_name_is_rejected(
+    name: str, manager_scope: AccessScope
+) -> None:
+    with pytest.raises(ReservedNameError):
+        guard(f"WITH {name} AS (SELECT 1 AS id) SELECT id FROM {name}", manager_scope)
+
+
+@pytest.mark.parametrize("sql", ["SELEC id FROM products", "SELECT id FROM products WHERE (", ""])
+def test_guard_invalid_sql_is_rejected(sql: str, manager_scope: AccessScope) -> None:
+    with pytest.raises(SqlSyntaxError):
+        guard(sql, manager_scope)
+
+
+def test_guard_comment_tricks_do_not_survive_rewrite(manager_scope: AccessScope) -> None:
+    result = guard(
+        "SELECT COUNT(*) AS n FROM products -- ; DROP TABLE products\n/* users */",
+        manager_scope,
+    )
+
+    assert "DROP" not in result.sql
+    assert "users */" not in result.sql
+
+
+def test_guard_error_is_serializable_for_the_llm(manager_scope: AccessScope) -> None:
+    with pytest.raises(ForbiddenColumnError) as exc_info:
+        guard("SELECT user_id FROM order_items", manager_scope)
+
+    body = exc_info.value.to_dict()
+    assert body["code"] == "ForbiddenColumnError"
+    assert "customer_key" in body["detail"]
+
+
+# --- Security review findings (2026-11-23) ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # forward reference: `a` reads `b` before it is defined -> BigQuery resolves a real table
+        "WITH a AS (SELECT k FROM b), b AS (SELECT 1 AS k) SELECT k FROM a",
+        # same trick against raw tables if a default dataset were ever set
+        "WITH a AS (SELECT TO_JSON_STRING(u) AS j FROM users u), users AS (SELECT 1 AS k) "
+        "SELECT j FROM a",
+        # self-reference without RECURSIVE
+        "WITH users AS (SELECT k FROM users) SELECT k FROM users",
+    ],
+    ids=["forward-ref", "forward-ref-raw-users", "self-ref-not-recursive"],
+)
+def test_guard_cte_used_outside_its_scope_is_rejected(sql: str, manager_scope: AccessScope) -> None:
+    with pytest.raises(UnknownTableError):
+        guard(sql, manager_scope)
+
+
+def test_guard_nested_with_is_rejected(manager_scope: AccessScope) -> None:
+    sql = (
+        "SELECT schema_name FROM INFORMATION_SCHEMA.SCHEMATA WHERE EXISTS ("
+        "WITH `INFORMATION_SCHEMA.SCHEMATA` AS (SELECT 1 AS k) "
+        "SELECT k FROM `INFORMATION_SCHEMA.SCHEMATA`)"
+    )
+
+    with pytest.raises(UnsupportedSqlError):
+        guard(sql, manager_scope)
+
+
+@pytest.mark.parametrize("name", ["`INFORMATION_SCHEMA.SCHEMATA`", "`my-cte`", "`a.b`"])
+def test_guard_cte_with_non_plain_name_is_rejected(name: str, manager_scope: AccessScope) -> None:
+    with pytest.raises(ReservedNameError):
+        guard(f"WITH {name} AS (SELECT 1 AS k) SELECT 2 AS k", manager_scope)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT schema_name FROM INFORMATION_SCHEMA.SCHEMATA",
+        "SELECT option_name FROM `INFORMATION_SCHEMA.PROJECT_OPTIONS`",
+    ],
+)
+def test_guard_unqualified_information_schema_is_rejected(
+    sql: str, manager_scope: AccessScope
+) -> None:
+    with pytest.raises(UnknownTableError):
+        guard(sql, manager_scope)
+
+
+def test_guard_ordered_ctes_referencing_earlier_ones_are_allowed(
+    manager_scope: AccessScope,
+) -> None:
+    result = guard(
+        "WITH a AS (SELECT order_id FROM orders), b AS (SELECT order_id FROM a) "
+        "SELECT COUNT(*) AS n FROM b",
+        manager_scope,
+    )
+
+    assert result.tables == frozenset({"orders"})
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT `bqutil.fn.int`('5') AS x",
+        "SELECT bqutil.fn.int('5') AS x",
+        "SELECT my_dataset.my_udf(1) AS x",
+        "SELECT my_udf(1) AS x",
+        "SELECT AI.GENERATE('x') AS x",
+        "SELECT KEYS.NEW_KEYSET('AEAD_AES_GCM_256') AS k",
+        "SELECT SESSION_USER() AS u",
+        "SELECT CURRENT_USER() AS u",
+    ],
+    ids=[
+        "backticked-udf",
+        "cross-project-udf",
+        "dataset-udf",
+        "unknown-function",
+        "ai-function",
+        "keys-function",
+        "session-user",
+        "current-user",
+    ],
+)
+def test_guard_disallowed_function_is_rejected(sql: str, manager_scope: AccessScope) -> None:
+    with pytest.raises(ForbiddenFunctionError):
+        guard(sql, manager_scope)
+
+
+def test_guard_common_analytics_functions_are_allowed(manager_scope: AccessScope) -> None:
+    sql = (
+        "SELECT DATE_TRUNC(DATE(created_at), QUARTER) AS q, "
+        "SAFE_DIVIDE(COUNTIF(status = 'Returned'), COUNT(*)) AS return_rate, "
+        "APPROX_COUNT_DISTINCT(customer_key) AS buyers, "
+        "ROUND(SUM(sale_price), 2) AS revenue, "
+        "FORMAT_TIMESTAMP('%Y-%m', MIN(created_at)) AS first_month, "
+        "DATE_DIFF(CURRENT_DATE(), DATE(MAX(created_at)), DAY) AS days_since_last "
+        "FROM order_items GROUP BY 1"
+    )
+
+    result = guard(sql, manager_scope)
+
+    assert result.tables == frozenset({"order_items"})
+
+
+def test_guard_customers_expose_signup_month_not_exact_timestamp(
+    manager_scope: AccessScope,
+) -> None:
+    result = guard("SELECT signup_month, COUNT(*) AS n FROM customers GROUP BY 1", manager_scope)
+
+    customers_cte = next(
+        cte
+        for cte in sqlglot.parse_one(result.sql, read="bigquery").find_all(exp.CTE)
+        if cte.alias == "customers"
+    )
+    assert "DATE_TRUNC" in customers_cte.sql(dialect="bigquery")
