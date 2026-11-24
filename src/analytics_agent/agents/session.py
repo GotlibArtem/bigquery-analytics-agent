@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from analytics_agent.access.scope import AccessScope
 from analytics_agent.data.bq_client import BigQueryRunner
 from analytics_agent.data.catalogue import load_catalogue
+from analytics_agent.observability.tracing import Tracer
 from analytics_agent.reports.entities import Catalogue
 from analytics_agent.reports.repository import ReportRepository
 from analytics_agent.resilience.budget import TurnBudget
@@ -36,6 +37,7 @@ class AgentSession:
     budget: TurnBudget
     queries: list[ExecutedQuery] = field(default_factory=list)
     catalogue_cache: Catalogue | None = None
+    tracer: Tracer | None = None
 
     @property
     def user_id(self) -> str:

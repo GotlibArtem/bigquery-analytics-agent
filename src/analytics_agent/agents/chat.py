@@ -18,6 +18,7 @@ from analytics_agent.agents.app import APP_NAME, AgentRuntime
 from analytics_agent.agents.orchestrator import ORCHESTRATOR_NAME
 from analytics_agent.exceptions import AppError
 from analytics_agent.guard.output_scrubber import scrub_pii
+from analytics_agent.observability.tracing import redact
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,7 @@ class ConfirmationRequest:
 
 @dataclass
 class TurnOutcome:
+    trace_id: str = ""
     text: str = ""
     confirmations: list[ConfirmationRequest] = field(default_factory=list)
     redactions: dict[str, int] = field(default_factory=dict)
@@ -74,7 +76,10 @@ class ChatSession:
 
     async def send(self, text: str) -> TurnOutcome:
         self.session.start_turn()
-        return await self.run(types.Content(role="user", parts=[types.Part(text=text)]))
+        self.runtime.tracer.start_turn(self.session.session_id, self.session.user_id, text)
+        return await self.run(
+            types.Content(role="user", parts=[types.Part(text=text)]), kind="question"
+        )
 
     async def answer(self, request: ConfirmationRequest, confirmed: bool) -> TurnOutcome:
         reply = types.FunctionResponse(
@@ -83,14 +88,21 @@ class ChatSession:
         logger.info(
             "confirmation_answered", extra={"tool": request.tool_name, "confirmed": confirmed}
         )
+        self.runtime.tracer.start_turn(
+            self.session.session_id,
+            self.session.user_id,
+            f"[confirmation {request.tool_name}: {'yes' if confirmed else 'no'}]",
+        )
         return await self.run(
-            types.Content(role="user", parts=[types.Part(function_response=reply)])
+            types.Content(role="user", parts=[types.Part(function_response=reply)]),
+            kind="confirmation",
+            confirmed=confirmed,
         )
 
-    async def run(self, message: types.Content) -> TurnOutcome:
+    async def run(self, message: types.Content, kind: str, **attributes: Any) -> TurnOutcome:
         if not self.started:
             await self.start()
-        outcome = TurnOutcome()
+        outcome = TurnOutcome(trace_id=self.runtime.tracer.trace_id or "")
         texts: list[str] = []
         try:
             async for event in self.runtime.runner.run_async(
@@ -107,6 +119,7 @@ class ChatSession:
                     texts.extend(part.text for part in event.content.parts or [] if part.text)
         except Exception as exc:
             error = classify_model_error(exc)
+            self.end_turn(kind, "error", error_class="llm_error" if error else "bug", **attributes)
             if error is None:
                 raise
             logger.warning("model_unavailable", extra={"error": type(exc).__name__})
@@ -116,7 +129,27 @@ class ChatSession:
             logger.warning("answer_pii_redacted", extra={"redactions": scrubbed.redactions})
         outcome.text = scrubbed.text
         outcome.redactions = scrubbed.redactions
+        self.end_turn(
+            kind,
+            "ok",
+            answer=redact(outcome.text),
+            pii_redactions=sum(scrubbed.redactions.values()),
+            confirmations_requested=len(outcome.confirmations),
+            **attributes,
+        )
         return outcome
+
+    def end_turn(self, kind: str, status: str, **attributes: Any) -> None:
+        budget = self.session.budget
+        self.runtime.tracing.flush_open_spans()
+        self.runtime.tracer.end_turn(
+            status,
+            kind=kind,
+            tool_calls=budget.tool_calls,
+            sql_failures=budget.sql_failures,
+            budget_exhausted=budget.exhausted_events,
+            **attributes,
+        )
 
 
 def confirmation_requests(event: Event) -> list[ConfirmationRequest]:

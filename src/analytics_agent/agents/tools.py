@@ -16,6 +16,7 @@ from analytics_agent.agents.session import AgentSession, ExecutedQuery
 from analytics_agent.exceptions import AppError
 from analytics_agent.guard.logical_schema import JOIN_KEYS, LOGICAL_TABLES
 from analytics_agent.guard.sql_guard import GuardSql
+from analytics_agent.observability.tracing import redact
 from analytics_agent.reports.models import ReportCriteria
 from analytics_agent.reports.services import (
     ConfirmReportDeletion,
@@ -73,6 +74,8 @@ def build_analyst_tools(session: AgentSession) -> list[Callable[..., ToolResult]
             status "ok" with columns and rows, or status "error" with a code and a detail
             that says how to fix the query.
         """
+        tracer = session.tracer
+        parent = tracer.active_tool_span_id if tracer else None
         try:
             guarded = GuardSql(
                 sql=sql,
@@ -80,11 +83,50 @@ def build_analyst_tools(session: AgentSession) -> list[Callable[..., ToolResult]
                 source_dataset=session.settings.source_dataset,
                 max_rows=session.settings.max_result_rows,
             )()
+        except AppError as exc:
+            if tracer:
+                tracer.record(
+                    "sql_guard",
+                    "error",
+                    parent,
+                    decision="rejected",
+                    code=exc.code,
+                    sql=redact(sql),
+                )
+            return error_result(exc)
+        if tracer:
+            tracer.record(
+                "sql_guard",
+                "ok",
+                parent,
+                decision="allowed",
+                tables=sorted(guarded.tables),
+                sql=redact(sql),
+            )
+
+        bq_span = tracer.start_span("bigquery", parent_id=parent) if tracer else None
+        try:
             result = session.bigquery.run(
-                guarded, labels={"user_id": session.user_id, "session_id": session.session_id}
+                guarded,
+                labels={
+                    "user_id": session.user_id,
+                    "session_id": session.session_id,
+                    "trace_id": (tracer.trace_id if tracer else None) or "none",
+                },
             )
         except AppError as exc:
+            if tracer and bq_span:
+                tracer.finish(bq_span, "error", code=exc.code)
             return error_result(exc)
+        if tracer and bq_span:
+            tracer.finish(
+                bq_span,
+                job_id=result.job_id,
+                bytes_processed=result.bytes_processed,
+                rows=len(result.rows),
+                truncated=result.truncated,
+                bq_ms=result.duration_ms,
+            )
 
         session.queries.append(
             ExecutedQuery(

@@ -1,1 +1,144 @@
-"""Aggregate the trace log into reliability, self-correction, safety and cost metrics (/metrics)."""
+"""Aggregate the trace log into reliability, self-correction, safety and cost metrics.
+
+Computed on demand from logs/traces.jsonl (`/metrics` in the CLI). Production computes
+the same numbers from the BigQuery agent-events table and alerts on them.
+"""
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from analytics_agent.observability.tracing import load_spans
+
+
+@dataclass
+class AgentMetrics:
+    # Reliability
+    questions: int = 0
+    success_rate: float | None = None
+    errors_by_class: dict[str, int] = field(default_factory=dict)
+    fallback_activations: int = 0
+    # Self-correction
+    questions_with_sql: int = 0
+    sql_first_try_success_rate: float | None = None
+    sql_recovery_rate: float | None = None
+    empty_result_rate: float | None = None
+    # Safety
+    guard_rejections: dict[str, int] = field(default_factory=dict)
+    pii_redactions: int = 0
+    confirmations: dict[str, int] = field(default_factory=dict)
+    # Cost and latency
+    latency_p50_s: float | None = None
+    latency_p95_s: float | None = None
+    tokens_per_question: float | None = None
+    bq_bytes_total: int = 0
+    avg_tool_calls_per_turn: float | None = None
+    max_tool_calls_per_turn: int = 0
+
+
+def compute_metrics(path: Path) -> AgentMetrics:
+    by_trace: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for span in load_spans(path):
+        by_trace[span["trace_id"]].append(span)
+
+    metrics = AgentMetrics()
+    errors: Counter[str] = Counter()
+    rejections: Counter[str] = Counter()
+    confirmations: Counter[str] = Counter()
+    latencies: list[float] = []
+    tool_calls: list[int] = []
+    tokens = 0
+    successes = 0
+    first_try_ok = 0
+    had_failure = 0
+    recovered = 0
+    bq_ok = 0
+    bq_empty = 0
+
+    for spans in by_trace.values():
+        turn = next((s for s in spans if s["name"] == "turn"), None)
+        if turn is None:
+            continue
+        attrs = turn["attributes"]
+        tool_calls.append(int(attrs.get("tool_calls") or 0))
+        metrics.pii_redactions += int(attrs.get("pii_redactions") or 0)
+        confirmations["requested"] += int(attrs.get("confirmations_requested") or 0)
+        if attrs.get("budget_exhausted"):
+            errors["budget_exhausted"] += 1
+
+        if attrs.get("kind") == "confirmation":
+            confirmations["approved" if attrs.get("confirmed") else "rejected"] += 1
+            continue
+
+        metrics.questions += 1
+        latencies.append(turn["duration_ms"] / 1000)
+        if turn["status"] == "ok":
+            successes += 1
+        else:
+            errors[attrs.get("error_class") or "unknown"] += 1
+
+        for span in spans:
+            attributes = span["attributes"]
+            if span["name"] == "llm_call":
+                tokens += int(attributes.get("tokens_in") or 0) + int(
+                    attributes.get("tokens_out") or 0
+                )
+                metrics.fallback_activations += 1 if attributes.get("fallback") else 0
+            elif span["name"] == "sql_guard" and attributes.get("decision") == "rejected":
+                rejections[attributes.get("code") or "unknown"] += 1
+            elif span["name"] == "bigquery":
+                if span["status"] == "ok":
+                    bq_ok += 1
+                    bq_empty += 1 if attributes.get("rows") == 0 else 0
+                    metrics.bq_bytes_total += int(attributes.get("bytes_processed") or 0)
+                else:
+                    errors["bq_error"] += 1
+
+        attempts = sql_attempts(spans)
+        if attempts:
+            metrics.questions_with_sql += 1
+            first_try_ok += 1 if attempts[0] else 0
+            if not all(attempts):
+                had_failure += 1
+                recovered += 1 if attempts[-1] else 0
+
+    if rejections:
+        errors["guard_reject"] += sum(rejections.values())
+    metrics.success_rate = ratio(successes, metrics.questions)
+    metrics.errors_by_class = dict(errors)
+    metrics.sql_first_try_success_rate = ratio(first_try_ok, metrics.questions_with_sql)
+    metrics.sql_recovery_rate = ratio(recovered, had_failure)
+    metrics.empty_result_rate = ratio(bq_empty, bq_ok)
+    metrics.guard_rejections = dict(rejections)
+    metrics.confirmations = {
+        key: confirmations[key] for key in ("requested", "approved", "rejected")
+    }
+    metrics.latency_p50_s = percentile(latencies, 0.50)
+    metrics.latency_p95_s = percentile(latencies, 0.95)
+    metrics.tokens_per_question = ratio(tokens, metrics.questions)
+    metrics.avg_tool_calls_per_turn = ratio(sum(tool_calls), len(tool_calls))
+    metrics.max_tool_calls_per_turn = max(tool_calls, default=0)
+    return metrics
+
+
+def sql_attempts(spans: list[dict[str, Any]]) -> list[bool]:
+    """One bool per run_query attempt, in order: True if it returned rows from BigQuery."""
+    attempts: list[bool] = []
+    for span in sorted(spans, key=lambda s: s["start"]):
+        if span["name"] == "sql_guard" and span["attributes"].get("decision") == "rejected":
+            attempts.append(False)
+        elif span["name"] == "bigquery":
+            attempts.append(span["status"] == "ok")
+    return attempts
+
+
+def ratio(numerator: float, denominator: float) -> float | None:
+    return numerator / denominator if denominator else None
+
+
+def percentile(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[round(p * (len(ordered) - 1))]

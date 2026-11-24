@@ -13,10 +13,12 @@ from google.adk.sessions.sqlite_session_service import SqliteSessionService
 from google.genai import types
 
 from analytics_agent.access.scope import load_access_scope
+from analytics_agent.agents.analyst import ANALYST_NAME
 from analytics_agent.agents.orchestrator import build_orchestrator
-from analytics_agent.agents.plugins import BudgetPlugin
+from analytics_agent.agents.plugins import BudgetPlugin, TracingPlugin
 from analytics_agent.agents.session import AgentSession
 from analytics_agent.data.bq_client import BigQueryRunner
+from analytics_agent.observability.tracing import Tracer
 from analytics_agent.reports.repository import ReportRepository
 from analytics_agent.resilience.budget import TurnBudget
 from analytics_agent.semantic.metrics import SessionMetrics, load_metrics_config
@@ -29,6 +31,8 @@ APP_NAME = "analytics_agent"
 class AgentRuntime:
     session: AgentSession
     runner: Runner
+    tracer: Tracer
+    tracing: TracingPlugin
 
 
 def build_model(settings: Settings) -> FallbackModel:
@@ -86,6 +90,7 @@ def build_runtime(
     settings: Settings, user_id: str, extra_plugins: list[BasePlugin] | None = None
 ) -> AgentRuntime:
     scope = load_access_scope(user_id, settings.users_config)
+    tracer = Tracer(settings.trace_path)
     budget = TurnBudget(
         max_tool_calls=settings.max_tool_calls, max_sql_failures=settings.max_sql_corrections
     )
@@ -97,11 +102,14 @@ def build_runtime(
         reports=ReportRepository.connect(settings.db_path),
         metrics=SessionMetrics(load_metrics_config(settings.metrics_config)),
         budget=budget,
+        tracer=tracer,
     )
+    tracing = TracingPlugin(tracer, primary_model=settings.model, analyst_name=ANALYST_NAME)
     app = App(
         name=APP_NAME,
         root_agent=build_orchestrator(session, build_model(settings)),
         plugins=[
+            tracing,  # first: always returns None, so it sees every call
             BudgetPlugin(budget),
             # Unexpected tool exceptions (bugs) become a message the model can explain,
             # instead of crashing the turn. Expected errors are returned as data.
@@ -118,4 +126,4 @@ def build_runtime(
             db_path=str(settings.db_path.with_name("sessions.sqlite"))
         ),
     )
-    return AgentRuntime(session=session, runner=runner)
+    return AgentRuntime(session=session, runner=runner, tracer=tracer, tracing=tracing)
