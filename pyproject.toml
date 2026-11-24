@@ -16,10 +16,16 @@ dependencies = [
     "typer>=0.15",
     "rich>=13.9",
     "requests>=2.32",
+    "httpx>=0.28",
 ]
 
 [project.scripts]
 analytics-agent = "analytics_agent.cli:app"
+
+[project.optional-dependencies]
+claude = [
+    "anthropic>=0.78",
+]
 
 [dependency-groups]
 dev = [

@@ -32,9 +32,24 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("AGENT_GOOGLE_API_KEY", "GOOGLE_API_KEY"),
     )
-    orchestrator_model: str = "gemini-3.5-flash"
-    analyst_model: str = "gemini-3.5-flash"
-    fallback_model: str = "gemini-3.5-flash-lite"
+    # Free-tier reality (measured 2026-11-24): flash-lite answers in ~1 s, flash queues for
+    # 60-80 s and often returns 503. Lite is primary; flash is the fallback on 429/5xx.
+    model: str = "gemini-3.5-flash-lite"
+    fallback_models: list[str] = ["gemini-3.5-flash"]
+    model_timeout_s: float = 90.0  # per model request; a hung call must not hang the turn
+    # Gemini backend: AI Studio API key (prototype default) or Vertex AI (production path:
+    # IAM instead of keys, regional residency, higher quotas). Same code, config only.
+    use_vertexai: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("AGENT_USE_VERTEXAI", "GOOGLE_GENAI_USE_VERTEXAI"),
+    )
+    vertex_location: str = "global"
+    # Optional, for development only: a "claude-*" model name switches to Anthropic via
+    # ADK's native AnthropicLlm (`uv sync --extra claude`). Reviewers use Gemini.
+    anthropic_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("AGENT_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+    )
 
     # --- Safety ---
     pseudonym_salt: SecretStr = SecretStr("")  # required: validated below, fails closed
