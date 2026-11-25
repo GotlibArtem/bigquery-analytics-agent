@@ -4,16 +4,11 @@ errors as data, and the two-phase delete with a confirmation rendered from the d
 BigQuery is an external boundary and is faked; guard, reports, metrics and state are real.
 """
 
-import datetime as dt
-from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 import pytest
 from google.adk.tools.tool_confirmation import ToolConfirmation
-from pydantic import SecretStr
 
-from analytics_agent.access.scope import AccessDirectory
 from analytics_agent.agents.answer import finalize_answer
 from analytics_agent.agents.deps import AgentDeps
 from analytics_agent.agents.orchestrator import metrics_used
@@ -31,53 +26,8 @@ from analytics_agent.agents.tools import (
     save_report_core,
     set_metric_definition_core,
 )
-from analytics_agent.data.bq_client import QueryResult
-from analytics_agent.data.catalogue import DataBounds
-from analytics_agent.guard.sql_guard import GuardedQuery
-from analytics_agent.observability.tracing import Tracer, load_spans
-from analytics_agent.reports.entities import Catalogue
-from analytics_agent.reports.repository import ReportRepository
-from analytics_agent.semantic.metrics import load_metrics_config
-from analytics_agent.settings import PROJECT_ROOT, Settings
-
-LEVIS_SQL = 'SELECT SUM(sale_price) AS revenue FROM products WHERE brand = "Levi\'s"'
-
-
-class FakeBigQuery:
-    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
-        self.rows = rows if rows is not None else [{"brand": "Levi's", "revenue": 6212.85}]
-        self.queries: list[GuardedQuery] = []
-
-    def run(self, query: GuardedQuery, labels: dict[str, str]) -> QueryResult:
-        self.queries.append(query)
-        return QueryResult(
-            columns=tuple(self.rows[0]) if self.rows else (),
-            rows=tuple(self.rows),
-            truncated=False,
-            bytes_processed=1,
-            job_id="job",
-            duration_ms=1,
-        )
-
-
-@pytest.fixture
-def deps(tmp_path: Path) -> Iterator[AgentDeps]:
-    repo = ReportRepository.connect(":memory:")
-    yield AgentDeps(
-        settings=Settings(_env_file=None, pseudonym_salt=SecretStr("x" * 64)),
-        access=AccessDirectory(PROJECT_ROOT / "config" / "users.yaml"),
-        bigquery=FakeBigQuery(),  # type: ignore[arg-type]
-        reports=repo,
-        metrics=load_metrics_config(PROJECT_ROOT / "config" / "metrics.yaml"),
-        tracer=Tracer(tmp_path / "traces.jsonl"),
-        catalogue_cache=Catalogue(
-            brands=frozenset({"Levi's", "Calvin Klein", "Columbia"}),
-            categories=frozenset(),
-            departments=frozenset(),
-        ),
-        bounds_cache=DataBounds(first_order=dt.date(2019, 1, 1), last_order=dt.date(2026, 11, 25)),
-    )
-    repo.close()
+from analytics_agent.observability.tracing import load_spans
+from tests.agents.conftest import LEVIS_SQL, FakeBigQuery
 
 
 def env_for(deps: AgentDeps, user_id: str = "apparel_manager", **kwargs: Any) -> ToolEnv:
