@@ -480,3 +480,67 @@ def test_guard_customer_level_output_is_rejected(sql: str, manager_scope: Access
 )
 def test_guard_aggregated_customer_data_is_allowed(sql: str, manager_scope: AccessScope) -> None:
     assert guard(sql, manager_scope).sql
+
+
+# --- Customer-level bypasses (automated security review, 2026-11-25) ---------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT ARRAY_AGG(customer_key) AS keys FROM customers",
+        "SELECT state, STRING_AGG(customer_key, ',') AS keys FROM customers GROUP BY state",
+        "SELECT MAX(customer_key) AS k FROM customers",
+        "SELECT ANY_VALUE(customer_key) AS k FROM customers",
+        "WITH c AS (SELECT customer_key AS k, age FROM customers) SELECT k, age FROM c",
+        "SELECT k FROM (SELECT customer_key AS k FROM orders) GROUP BY k",
+        "WITH a AS (SELECT customer_key AS k FROM orders), b AS (SELECT k AS z FROM a) "
+        "SELECT z FROM b",
+        "SELECT CONCAT('id-', customer_key) AS k FROM customers",
+    ],
+    ids=[
+        "array-agg",
+        "string-agg",
+        "max",
+        "any-value",
+        "cte-alias",
+        "subquery-alias-group-by",
+        "chained-alias",
+        "wrapped-in-function",
+    ],
+)
+def test_guard_customer_key_leak_variants_are_rejected(
+    sql: str, manager_scope: AccessScope
+) -> None:
+    with pytest.raises(CustomerLevelDataError):
+        guard(sql, manager_scope)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT age, gender, state FROM customers",
+        "SELECT c.age, oi.sale_price FROM order_items oi JOIN customers c USING (customer_key)",
+        "SELECT age, state, COUNT(*) OVER () AS total FROM customers",
+    ],
+    ids=["raw-person-rows", "joined-person-rows", "window-is-not-aggregation"],
+)
+def test_guard_unaggregated_rows_about_people_are_rejected(
+    sql: str, manager_scope: AccessScope
+) -> None:
+    with pytest.raises(CustomerLevelDataError):
+        guard(sql, manager_scope)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT APPROX_COUNT_DISTINCT(customer_key) AS buyers FROM orders",
+        "SELECT c.state, COUNT(DISTINCT oi.customer_key) AS buyers, SUM(oi.sale_price) AS rev "
+        "FROM order_items oi JOIN customers c USING (customer_key) GROUP BY 1",
+        "SELECT COUNT(*) AS customers FROM customers",
+    ],
+    ids=["approx-distinct", "aggregated-join", "count-star"],
+)
+def test_guard_aggregates_over_people_are_allowed(sql: str, manager_scope: AccessScope) -> None:
+    assert guard(sql, manager_scope).sql

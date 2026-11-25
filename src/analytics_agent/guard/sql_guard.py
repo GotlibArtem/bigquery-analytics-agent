@@ -50,6 +50,8 @@ WRITE_NODES: tuple[type[exp.Expr], ...] = (
 # Built-ins that reveal the caller's identity or reach models / keys / external systems.
 FORBIDDEN_FUNCTIONS: tuple[type[exp.Expr], ...] = (exp.SessionUser, exp.CurrentUser)
 FORBIDDEN_FUNCTION_PREFIXES = ("AI", "ML")
+KEY_COUNTERS: tuple[type[exp.Expr], ...] = (exp.Count, exp.ApproxDistinct)
+PERSON_ATTRIBUTES = ("age", "gender", "state", "country", "traffic_source", "signup_month")
 CUSTOMER_LEVEL_HINT = (
     "Results may not list individual customers (re-identification risk). Aggregate them, "
     "e.g. COUNT(DISTINCT customer_key), or return only the measures of a ranking."
@@ -235,22 +237,33 @@ class GuardSql(BaseService[GuardedQuery]):
             )
 
     def check_customer_level(self, tree: exp.Expr) -> None:
-        """The final result may not identify individual customers.
+        """The result may not identify or describe individual customers.
 
-        customer_key may be used inside the query (joins, CTEs, COUNT DISTINCT) but not
-        returned or grouped on in the outermost SELECT. Production adds BigQuery's
-        aggregation threshold policy (k distinct customers per group) at the engine.
+        Lineage is followed through CTEs and subqueries by output name (conservatively:
+        a name derived from customer data anywhere counts everywhere):
+        - customer key: anything computed from customer_key, except COUNT / COUNT(DISTINCT)
+          / APPROX_COUNT_DISTINCT, may not be returned or grouped on in the outer SELECT
+          (this also blocks ARRAY_AGG, STRING_AGG, MIN/MAX, ANY_VALUE and aliases);
+        - person attributes (age, gender, state, ...) from a non-aggregated level must be
+          aggregated in the outer SELECT: no one-row-per-person results.
+        Group sizes are not checked here: production applies BigQuery's aggregation
+        threshold policy (k distinct customers per group) at the engine.
         """
-        for select in outer_selects(tree):
-            for projection in select.expressions:
-                for column in projection.find_all(exp.Column):
-                    if column.name.lower() == "customer_key" and not column.find_ancestor(
-                        exp.AggFunc
-                    ):
-                        raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
+        selects = outer_selects(tree)
+        key_names = derived_names(tree, {"customer_key"}, key_lineage=True)
+        person_names = derived_names(tree, set(PERSON_ATTRIBUTES), key_lineage=False)
+        for select in selects:
             group = select.args.get("group")
-            if group and any(c.name.lower() == "customer_key" for c in group.find_all(exp.Column)):
+            grouped_on = {c.name.lower() for c in group.find_all(exp.Column)} if group else set()
+            if grouped_on & key_names:
                 raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
+            for projection in select.expressions:
+                if references(projection, key_names, KEY_COUNTERS):
+                    raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
+                if not is_aggregated(select) and references(
+                    projection, person_names, (exp.AggFunc,)
+                ):
+                    raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
 
     # --- Rewrite -----------------------------------------------------------------------
 
@@ -303,11 +316,67 @@ def is_brand_column(node: exp.Expr | None) -> bool:
 
 
 def outer_selects(tree: exp.Expr) -> list[exp.Select]:
+    """The SELECTs that produce the result rows. Unknown shapes fail closed."""
     if isinstance(tree, exp.Select):
         return [tree]
     if isinstance(tree, exp.SetOperation):
         return outer_selects(tree.this) + outer_selects(tree.expression)
-    return []
+    if isinstance(tree, exp.Subquery):
+        return outer_selects(tree.this)
+    raise UnsupportedSqlError("Unsupported query shape. Write a plain SELECT.")
+
+
+def derived_names(tree: exp.Expr, seeds: set[str], key_lineage: bool) -> set[str]:
+    """Output names computed from the seed columns, to a fixpoint across all SELECTs.
+
+    key_lineage: any expression over the key except a distinct count stays a key.
+    Otherwise (person attributes): only non-aggregated levels pass the attribute on.
+    """
+    names = set(seeds)
+    selects = list(tree.find_all(exp.Select))
+    changed = True
+    while changed:
+        changed = False
+        for select in selects:
+            if not key_lineage and is_aggregated(select):
+                continue
+            stop = KEY_COUNTERS if key_lineage else (exp.AggFunc,)
+            for projection in select.expressions:
+                name = projection.alias_or_name.lower()
+                if name and name not in names and references(projection, names, stop):
+                    names.add(name)
+                    changed = True
+    return names
+
+
+def references(expr: exp.Expr, names: set[str], allowed: tuple[type[exp.Expr], ...]) -> bool:
+    """True if expr uses one of names outside an `allowed` wrapper (e.g. COUNT)."""
+    for column in expr.find_all(exp.Column):
+        if column.name.lower() in names and not wrapped_by(column, expr, allowed):
+            return True
+    return False
+
+
+def wrapped_by(node: exp.Expr, root: exp.Expr, wrappers: tuple[type[exp.Expr], ...]) -> bool:
+    current = node.parent
+    while current is not None:
+        if isinstance(current, wrappers):
+            return True
+        if current is root:
+            return False
+        current = current.parent
+    return False
+
+
+def is_aggregated(select: exp.Select) -> bool:
+    """GROUP BY, or an aggregate that collapses rows (window functions do not)."""
+    if select.args.get("group"):
+        return True
+    return any(
+        not wrapped_by(agg, projection, (exp.Window,))
+        for projection in select.expressions
+        for agg in projection.find_all(exp.AggFunc)
+    )
 
 
 def visible_ctes(table: exp.Table, agent_ctes: AgentCtes) -> set[str]:

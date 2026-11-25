@@ -8,6 +8,7 @@ import pytest
 from google.cloud import bigquery
 
 from analytics_agent.access.scope import AccessScope
+from analytics_agent.guard.scope_rewrite import build_scoped_ctes_sql
 from analytics_agent.guard.sql_guard import GuardedQuery, GuardSql
 from tests.conftest import SOURCE_DATASET
 
@@ -80,16 +81,35 @@ def test_manager_items_belong_only_to_own_brands(
     assert result.loc[0, "foreign_items"] == 0
 
 
-def test_customer_keys_are_consistent_pseudonyms(
+def test_customer_keys_are_consistent_across_tables(
     client: bigquery.Client, manager_scope: AccessScope
 ) -> None:
     sql = (
-        "SELECT COUNT(*) AS item_rows, COUNTIF(c.customer_key IS NULL) AS unmatched, "
-        "MIN(LENGTH(oi.customer_key)) AS key_len "
+        "SELECT COUNT(DISTINCT oi.customer_key) AS buyers, "
+        "COUNT(DISTINCT c.customer_key) AS matched "
         "FROM order_items oi LEFT JOIN customers c USING (customer_key)"
     )
 
     result = run(client, guard(sql, manager_scope))
 
-    assert result.loc[0, "unmatched"] == 0
-    assert result.loc[0, "key_len"] == 64  # hex SHA-256, not a raw user id
+    assert result.loc[0, "buyers"] > 0
+    assert result.loc[0, "matched"] == result.loc[0, "buyers"]
+
+
+def test_customer_key_is_a_salted_hash_not_a_user_id(client: bigquery.Client) -> None:
+    # Checks the rewrite itself, bypassing the agent-facing rule that forbids
+    # selecting expressions over customer_key.
+    ctes = build_scoped_ctes_sql(SOURCE_DATASET, restricted=False).rsplit("SELECT 1", 1)[0]
+    query = GuardedQuery(
+        sql=ctes + "SELECT MIN(LENGTH(customer_key)) AS key_len, "
+        "COUNTIF(REGEXP_CONTAINS(customer_key, r'^[0-9a-f]{64}$')) = COUNT(*) AS all_hex "
+        "FROM customers",
+        brands=None,
+        tables=frozenset({"customers"}),
+        row_limit=1,
+    )
+
+    result = run(client, query)
+
+    assert result.loc[0, "key_len"] == 64
+    assert bool(result.loc[0, "all_hex"])

@@ -79,10 +79,13 @@ def build_claude(name: str, settings: Settings) -> BaseLlm:
     return AnthropicLlm(model=name, client=client)
 
 
-def build_app(deps: AgentDeps) -> tuple[App, TracingPlugin]:
-    """The deployable App: built once, serves every user (the Agent Engine model)."""
+def build_app(deps: AgentDeps, model: BaseLlm | None = None) -> App:
+    """The deployable App: built once, serves every user (the Agent Engine model).
+
+    `model` is injectable for deterministic runner tests with a scripted LLM.
+    """
     settings = deps.settings
-    model = build_model(settings)
+    model = model or build_model(settings)
     budget = BudgetPlugin(settings)
     tracing = TracingPlugin(deps.tracer, budget, primary_model=settings.model, analyst=ANALYST_NAME)
     app = App(
@@ -100,15 +103,15 @@ def build_app(deps: AgentDeps) -> tuple[App, TracingPlugin]:
         events_compaction_config=EventsCompactionConfig(
             token_threshold=settings.compaction_token_threshold,
             event_retention_size=6,
-            summarizer=LlmEventSummarizer(llm=build_llm(settings.model, settings)),
+            summarizer=LlmEventSummarizer(llm=model),
         ),
     )
-    return app, tracing
+    return app
 
 
 def build_runtime(settings: Settings) -> AgentRuntime:
     deps = build_deps(settings)
-    app, _ = build_app(deps)
+    app = build_app(deps)
     settings.db_path.parent.mkdir(parents=True, exist_ok=True)
     runner = Runner(
         app=app,
