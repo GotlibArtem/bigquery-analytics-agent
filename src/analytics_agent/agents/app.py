@@ -1,27 +1,21 @@
-"""Assemble the ADK App and Runner for one CLI session."""
+"""Assemble the deployable ADK App (once per process) and the local Runner for the CLI."""
 
-import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from google.adk.agents.run_config import RunConfig, ToolThreadPoolConfig
 from google.adk.apps.app import App, EventsCompactionConfig
+from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
 from google.adk.models import BaseLlm, FallbackModel, Gemini
-from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.plugins.reflect_retry_tool_plugin import ReflectAndRetryToolPlugin
 from google.adk.runners import Runner
 from google.adk.sessions.sqlite_session_service import SqliteSessionService
 from google.genai import types
 
-from analytics_agent.access.scope import load_access_scope
 from analytics_agent.agents.analyst import ANALYST_NAME
+from analytics_agent.agents.deps import AgentDeps, build_deps
 from analytics_agent.agents.orchestrator import build_orchestrator
 from analytics_agent.agents.plugins import BudgetPlugin, TracingPlugin
-from analytics_agent.agents.session import AgentSession
-from analytics_agent.data.bq_client import BigQueryRunner
-from analytics_agent.observability.tracing import Tracer
-from analytics_agent.reports.repository import ReportRepository
-from analytics_agent.resilience.budget import TurnBudget
-from analytics_agent.semantic.metrics import SessionMetrics, load_metrics_config
 from analytics_agent.settings import Settings
 
 APP_NAME = "analytics_agent"
@@ -29,10 +23,9 @@ APP_NAME = "analytics_agent"
 
 @dataclass
 class AgentRuntime:
-    session: AgentSession
+    deps: AgentDeps
     runner: Runner
-    tracer: Tracer
-    tracing: TracingPlugin
+    run_config: RunConfig
 
 
 def build_model(settings: Settings) -> FallbackModel:
@@ -86,39 +79,36 @@ def build_claude(name: str, settings: Settings) -> BaseLlm:
     return AnthropicLlm(model=name, client=client)
 
 
-def build_runtime(
-    settings: Settings, user_id: str, extra_plugins: list[BasePlugin] | None = None
-) -> AgentRuntime:
-    scope = load_access_scope(user_id, settings.users_config)
-    tracer = Tracer(settings.trace_path)
-    budget = TurnBudget(
-        max_tool_calls=settings.max_tool_calls, max_sql_failures=settings.max_sql_corrections
-    )
-    session = AgentSession(
-        settings=settings,
-        scope=scope,
-        session_id=str(uuid.uuid4()),
-        bigquery=BigQueryRunner.from_settings(settings),
-        reports=ReportRepository.connect(settings.db_path),
-        metrics=SessionMetrics(load_metrics_config(settings.metrics_config)),
-        budget=budget,
-        tracer=tracer,
-    )
-    tracing = TracingPlugin(tracer, primary_model=settings.model, analyst_name=ANALYST_NAME)
+def build_app(deps: AgentDeps) -> tuple[App, TracingPlugin]:
+    """The deployable App: built once, serves every user (the Agent Engine model)."""
+    settings = deps.settings
+    model = build_model(settings)
+    budget = BudgetPlugin(settings)
+    tracing = TracingPlugin(deps.tracer, budget, primary_model=settings.model, analyst=ANALYST_NAME)
     app = App(
         name=APP_NAME,
-        root_agent=build_orchestrator(session, build_model(settings)),
+        root_agent=build_orchestrator(deps, model),
         plugins=[
             tracing,  # first: always returns None, so it sees every call
-            BudgetPlugin(budget),
+            budget,
             # Unexpected tool exceptions (bugs) become a message the model can explain,
             # instead of crashing the turn. Expected errors are returned as data.
             ReflectAndRetryToolPlugin(max_retries=1, throw_exception_if_retry_exceeded=False),
-            *(extra_plugins or []),
         ],
-        # Long conversations: older events are summarized so the context stays small.
-        events_compaction_config=EventsCompactionConfig(compaction_interval=8, overlap_size=2),
+        # Long conversations: older events are summarized by the light model once the
+        # context passes the threshold, so a session cannot grow without bound.
+        events_compaction_config=EventsCompactionConfig(
+            token_threshold=settings.compaction_token_threshold,
+            event_retention_size=6,
+            summarizer=LlmEventSummarizer(llm=build_llm(settings.model, settings)),
+        ),
     )
+    return app, tracing
+
+
+def build_runtime(settings: Settings) -> AgentRuntime:
+    deps = build_deps(settings)
+    app, _ = build_app(deps)
     settings.db_path.parent.mkdir(parents=True, exist_ok=True)
     runner = Runner(
         app=app,
@@ -126,4 +116,8 @@ def build_runtime(
             db_path=str(settings.db_path.with_name("sessions.sqlite"))
         ),
     )
-    return AgentRuntime(session=session, runner=runner, tracer=tracer, tracing=tracing)
+    run_config = RunConfig(
+        max_llm_calls=settings.max_llm_calls_hard,
+        tool_thread_pool_config=ToolThreadPoolConfig(max_workers=4),
+    )
+    return AgentRuntime(deps=deps, runner=runner, run_config=run_config)

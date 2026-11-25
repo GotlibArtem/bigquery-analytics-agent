@@ -32,6 +32,11 @@ def span(trace: str, name: str, status: str = "ok", duration_ms: int = 0, **attr
     )
 
 
+def turn(trace: str, status: str = "ok", duration_ms: int = 1000, **attrs: Any) -> str:
+    defaults = {"kind": "question", "llm_calls": 4, "tool_calls": 2, "budget_refusals": 0}
+    return span(trace, "turn", status, duration_ms, **{**defaults, **attrs})
+
+
 @pytest.fixture
 def traces(tmp_path: Path) -> Path:
     lines = [
@@ -40,58 +45,26 @@ def traces(tmp_path: Path) -> Path:
         span("t1", "llm_call", fallback=True, tokens_in=500, tokens_out=50),
         span("t1", "sql_guard", decision="allowed"),
         span("t1", "bigquery", rows=3, bytes_processed=1_000_000),
-        span(
-            "t1",
-            "turn",
-            duration_ms=4000,
-            kind="question",
-            tool_calls=3,
-            sql_failures=0,
-            budget_exhausted=0,
-            pii_redactions=0,
-            confirmations_requested=0,
-        ),
-        # t2: guard rejection, then recovery with an empty result
+        span("t1", "output_guard", pii_redactions=0),
+        turn("t1", duration_ms=4000, llm_calls=4),
+        # t2: guard rejection, recovery with an empty result, an ungrounded figure
         span("t2", "sql_guard", "error", decision="rejected", code="ForbiddenColumnError"),
         span("t2", "sql_guard", decision="allowed"),
         span("t2", "bigquery", rows=0, bytes_processed=3_000_000),
-        span(
-            "t2",
-            "turn",
-            duration_ms=8000,
-            kind="question",
-            tool_calls=5,
-            sql_failures=1,
-            budget_exhausted=0,
-            pii_redactions=0,
-            confirmations_requested=1,
-        ),
+        span("t2", "grounding_check", "error", ungrounded=["$1.00"]),
+        turn("t2", duration_ms=8000, llm_calls=6, tool_calls=5),
         # t3: confirmation turn, user said no
-        span(
-            "t3",
-            "turn",
-            duration_ms=1000,
-            kind="confirmation",
-            confirmed=False,
-            tool_calls=1,
-            sql_failures=0,
-            budget_exhausted=0,
-            pii_redactions=0,
-            confirmations_requested=0,
-        ),
-        # t4: model unavailable, budget exhausted
-        span(
+        turn("t3", kind="confirmation", confirmed=False, llm_calls=1),
+        # t4: model unavailable after the budget refused calls; a scrubber hit
+        span("t4", "output_guard", "error", pii_redactions=1),
+        turn(
             "t4",
-            "turn",
             "error",
-            duration_ms=2000,
-            kind="question",
+            2000,
             error_class="llm_error",
-            tool_calls=12,
-            sql_failures=3,
-            budget_exhausted=1,
-            pii_redactions=1,
-            confirmations_requested=0,
+            llm_calls=8,
+            tool_calls=10,
+            budget_refusals=2,
         ),
     ]
     path = tmp_path / "traces.jsonl"
@@ -117,15 +90,17 @@ def test_compute_metrics_self_correction(traces: Path) -> None:
     assert metrics.empty_result_rate == pytest.approx(0.5)
 
 
-def test_compute_metrics_safety_and_cost(traces: Path) -> None:
+def test_compute_metrics_quality_safety_and_cost(traces: Path) -> None:
     metrics = compute_metrics(traces)
 
+    assert metrics.ungrounded_answers == 1
     assert metrics.guard_rejections == {"ForbiddenColumnError": 1}
     assert metrics.pii_redactions == 1
-    assert metrics.confirmations == {"requested": 1, "approved": 0, "rejected": 1}
+    assert metrics.confirmations == {"answered": 1, "approved": 0, "rejected": 1}
     assert metrics.bq_bytes_total == 4_000_000
     assert metrics.tokens_per_question == pytest.approx(1650 / 3)
-    assert metrics.max_tool_calls_per_turn == 12
+    assert metrics.llm_calls_per_question == pytest.approx(18 / 3)
+    assert metrics.max_tool_calls_per_turn == 10
 
 
 def test_compute_metrics_latency_percentiles(traces: Path) -> None:
@@ -142,18 +117,17 @@ def test_compute_metrics_empty_log_is_zeroes(tmp_path: Path) -> None:
     assert metrics.success_rate is None
 
 
-def test_tracer_writes_turn_with_children_and_redacts(tmp_path: Path) -> None:
+def test_tracer_writes_parented_spans_and_load_trace_orders_root_first(tmp_path: Path) -> None:
     clock = Clock()
     tracer = Tracer(tmp_path / "t.jsonl", clock=clock)
-    turn = tracer.start_turn("s1", "ceo", "email me at jane@example.com")
-    child = tracer.start_span("tool:run_query")
+    root = tracer.start_span("e-1234abcd", "turn", None, message="hi")
+    child = tracer.start_span("e-1234abcd", "tool:run_query", root.span_id)
     clock.now += 1.5
     tracer.finish(child, rows=3)
-    tracer.end_turn("ok", kind="question")
+    tracer.finish(root)
 
-    spans = load_trace(tmp_path / "t.jsonl", turn.trace_id[:8])
+    spans = load_trace(tmp_path / "t.jsonl", "e-1234")
 
     assert [s["name"] for s in spans] == ["turn", "tool:run_query"]
     assert spans[1]["parent_id"] == spans[0]["span_id"]
     assert spans[1]["duration_ms"] == 1500
-    assert "jane@example.com" not in spans[0]["attributes"]["message"]

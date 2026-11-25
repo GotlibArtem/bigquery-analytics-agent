@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from analytics_agent.access.exceptions import AccessConfigError, UnknownUserError
-from analytics_agent.access.scope import load_access_scope
+from analytics_agent.access.scope import AccessDirectory, load_access_scope
 from analytics_agent.settings import PROJECT_ROOT
 
 
@@ -63,3 +63,12 @@ def test_repo_users_config_is_valid() -> None:
     scope = load_access_scope("apparel_manager", PROJECT_ROOT / "config" / "users.yaml")
 
     assert scope.brands == frozenset({"Calvin Klein", "Levi's"})
+
+
+def test_access_directory_resolves_users_and_rejects_unknown() -> None:
+    directory = AccessDirectory(PROJECT_ROOT / "config" / "users.yaml")
+
+    assert directory.scope_for("ceo").is_unrestricted
+    assert directory.scope_for("niche_manager").brands == frozenset({"DC Shoes"})
+    with pytest.raises(UnknownUserError):
+        directory.scope_for("intruder")

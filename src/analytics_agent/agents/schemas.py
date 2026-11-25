@@ -1,0 +1,42 @@
+"""Typed hand-off between the orchestrator and the data analyst.
+
+AgentTool turns AnalysisRequest into the tool's parameters and the analyst returns an
+AnalysisResult (ADK enforces output_schema on the final answer, tools stay available
+during the loop). Typed fields keep periods explicit, carry the metric names used so
+code can state the definitions, and stop numbers from being lost in paraphrase.
+Field types stay simple so they work as Gemini and Claude response schemas.
+"""
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class AnalysisRequest(BaseModel):
+    question: str = Field(description="The analysis to perform, self-contained, in plain words.")
+    metrics: list[str] = Field(
+        default_factory=list,
+        description="Metric names from the definitions to use, e.g. ['revenue'].",
+    )
+    date_from: str | None = Field(default=None, description="Inclusive start, YYYY-MM-DD (UTC).")
+    date_to: str | None = Field(default=None, description="Inclusive end, YYYY-MM-DD (UTC).")
+    group_by: list[str] = Field(
+        default_factory=list, description="Breakdowns, e.g. ['brand', 'month']."
+    )
+
+
+class AnalysisResult(BaseModel):
+    status: Literal["ok", "no_data", "failed"] = Field(
+        description="ok: answered; no_data: query ran but nothing matched; failed: could not run."
+    )
+    finding: str = Field(description="The answer in one or two sentences, with the key numbers.")
+    table_markdown: str = Field(
+        default="", description="Key numbers as a Markdown table, at most 15 rows; '' if none."
+    )
+    metrics_used: list[str] = Field(
+        default_factory=list, description="Names of the metric definitions applied."
+    )
+    caveats: list[str] = Field(
+        default_factory=list, description="Truncation, small groups, assumptions made."
+    )
+    sql: str = Field(default="", description="The final SQL that produced the numbers.")

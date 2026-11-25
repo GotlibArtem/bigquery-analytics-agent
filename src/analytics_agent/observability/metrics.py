@@ -24,7 +24,8 @@ class AgentMetrics:
     sql_first_try_success_rate: float | None = None
     sql_recovery_rate: float | None = None
     empty_result_rate: float | None = None
-    # Safety
+    # Quality and safety
+    ungrounded_answers: int = 0
     guard_rejections: dict[str, int] = field(default_factory=dict)
     pii_redactions: int = 0
     confirmations: dict[str, int] = field(default_factory=dict)
@@ -32,6 +33,7 @@ class AgentMetrics:
     latency_p50_s: float | None = None
     latency_p95_s: float | None = None
     tokens_per_question: float | None = None
+    llm_calls_per_question: float | None = None
     bq_bytes_total: int = 0
     avg_tool_calls_per_turn: float | None = None
     max_tool_calls_per_turn: int = 0
@@ -56,15 +58,19 @@ def compute_metrics(path: Path) -> AgentMetrics:
     bq_ok = 0
     bq_empty = 0
 
+    llm_calls = 0
     for spans in by_trace.values():
+        for span in spans:
+            if span["name"] == "output_guard":
+                metrics.pii_redactions += int(span["attributes"].get("pii_redactions") or 0)
+            elif span["name"] == "grounding_check" and span["status"] == "error":
+                metrics.ungrounded_answers += 1
         turn = next((s for s in spans if s["name"] == "turn"), None)
         if turn is None:
             continue
         attrs = turn["attributes"]
         tool_calls.append(int(attrs.get("tool_calls") or 0))
-        metrics.pii_redactions += int(attrs.get("pii_redactions") or 0)
-        confirmations["requested"] += int(attrs.get("confirmations_requested") or 0)
-        if attrs.get("budget_exhausted"):
+        if attrs.get("budget_refusals"):
             errors["budget_exhausted"] += 1
 
         if attrs.get("kind") == "confirmation":
@@ -72,6 +78,7 @@ def compute_metrics(path: Path) -> AgentMetrics:
             continue
 
         metrics.questions += 1
+        llm_calls += int(attrs.get("llm_calls") or 0)
         latencies.append(turn["duration_ms"] / 1000)
         if turn["status"] == "ok":
             successes += 1
@@ -111,12 +118,16 @@ def compute_metrics(path: Path) -> AgentMetrics:
     metrics.sql_recovery_rate = ratio(recovered, had_failure)
     metrics.empty_result_rate = ratio(bq_empty, bq_ok)
     metrics.guard_rejections = dict(rejections)
+    # Every confirmation turn answers one request; unanswered ones show as abandoned turns.
     metrics.confirmations = {
-        key: confirmations[key] for key in ("requested", "approved", "rejected")
+        "answered": confirmations["approved"] + confirmations["rejected"],
+        "approved": confirmations["approved"],
+        "rejected": confirmations["rejected"],
     }
     metrics.latency_p50_s = percentile(latencies, 0.50)
     metrics.latency_p95_s = percentile(latencies, 0.95)
     metrics.tokens_per_question = ratio(tokens, metrics.questions)
+    metrics.llm_calls_per_question = ratio(llm_calls, metrics.questions)
     metrics.avg_tool_calls_per_turn = ratio(sum(tool_calls), len(tool_calls))
     metrics.max_tool_calls_per_turn = max(tool_calls, default=0)
     return metrics

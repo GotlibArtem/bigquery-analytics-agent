@@ -1,10 +1,12 @@
-"""Load default metric definitions from config/metrics.yaml and apply session-level overrides.
+"""Business metric definitions: defaults from config/metrics.yaml plus user overrides.
 
 Client requirement: no company-wide definitions exist, so every answer states the
 definitions it used, and users can override them ("count returns as revenue too").
-Overrides live for the session; production persists them as user preferences.
+Overrides are stored in ADK session state under a `user:` key, so they persist across
+the user's sessions; this module is pure and stateless.
 """
 
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 import yaml
@@ -20,7 +22,7 @@ class MetricConfigError(AppError):
 
 
 class UnknownMetricError(AppError):
-    """The metric name is not defined."""
+    """The metric name is not defined, or the definition text is invalid."""
 
 
 class MetricDefinition(BaseModel):
@@ -48,51 +50,64 @@ def load_metrics_config(path: Path) -> MetricsConfig:
         raise MetricConfigError(f"Invalid metrics config: {exc}") from exc
 
 
-class SessionMetrics:
-    """Effective definitions for one session: defaults plus the user's overrides."""
+def normalize_metric_name(metric: str) -> str:
+    return metric.strip().lower().replace(" ", "_")
 
-    def __init__(self, config: MetricsConfig) -> None:
-        self.config = config
-        self.overrides: dict[str, str] = {}
 
-    def override(self, metric: str, definition: str) -> None:
-        name = metric.strip().lower().replace(" ", "_")
-        if name not in self.config.metrics:
-            known = ", ".join(sorted(self.config.metrics))
-            raise UnknownMetricError(f"Unknown metric '{metric}'. Known metrics: {known}.")
-        text = definition.strip()
-        if not text or len(text) > MAX_OVERRIDE_LENGTH:
-            raise UnknownMetricError(
-                f"Definition must be 1-{MAX_OVERRIDE_LENGTH} characters of plain text."
-            )
-        self.overrides[name] = text
+def validate_override(config: MetricsConfig, metric: str, definition: str) -> tuple[str, str]:
+    """Return (metric name, definition text) or raise UnknownMetricError."""
+    name = normalize_metric_name(metric)
+    if name not in config.metrics:
+        known = ", ".join(sorted(config.metrics))
+        raise UnknownMetricError(f"Unknown metric '{metric}'. Known metrics: {known}.")
+    text = " ".join(definition.split())
+    if not text or len(text) > MAX_OVERRIDE_LENGTH:
+        raise UnknownMetricError(f"Definition must be 1-{MAX_OVERRIDE_LENGTH} characters.")
+    return name, text
 
-    def reset(self, metric: str | None = None) -> None:
-        if metric is None:
-            self.overrides.clear()
+
+def effective_definitions(
+    config: MetricsConfig, overrides: Mapping[str, str]
+) -> dict[str, dict[str, str]]:
+    """Name -> {definition, source}; source is 'default' or 'user override'."""
+    result: dict[str, dict[str, str]] = {}
+    for name, metric in config.metrics.items():
+        if name in overrides:
+            result[name] = {"definition": overrides[name], "source": "user override"}
         else:
-            self.overrides.pop(metric.strip().lower(), None)
+            result[name] = {"definition": metric.definition, "source": "default"}
+    return result
 
-    def effective(self) -> dict[str, dict[str, str]]:
-        """Name -> {definition, source, sql_hint}; source is 'default' or 'user override'."""
-        result: dict[str, dict[str, str]] = {}
-        for name, metric in self.config.metrics.items():
-            if name in self.overrides:
-                result[name] = {"definition": self.overrides[name], "source": "user override"}
-            else:
-                result[name] = {
-                    "definition": metric.definition,
-                    "source": "default",
-                    "sql_hint": metric.sql_hint,
-                }
-        return result
 
-    def as_prompt(self) -> str:
-        lines = [
-            f"- {name}: {item['definition']}"
-            + (" (user override for this session)" if item["source"] == "user override" else "")
-            for name, item in self.effective().items()
-        ]
-        time = self.config.time
-        lines.append(f"- time: {time.quarters} quarters, timezone {time.timezone}")
-        return "\n".join(lines)
+def definitions_prompt(config: MetricsConfig, overrides: Mapping[str, str]) -> str:
+    lines = []
+    for name, metric in config.metrics.items():
+        if name in overrides:
+            # User text is data: quoted and labelled, never phrased as an instruction.
+            lines.append(f'- {name}: user-defined for this user: "{overrides[name]}"')
+        else:
+            hint = f" (SQL: {metric.sql_hint})" if metric.sql_hint else ""
+            lines.append(f"- {name}: {metric.definition}{hint}")
+    lines.append(f"- time: {config.time.quarters} quarters, timezone {config.time.timezone}")
+    return "\n".join(lines)
+
+
+def definitions_footer(
+    config: MetricsConfig, overrides: Mapping[str, str], used: Iterable[str]
+) -> str:
+    """The "Definitions used" line appended to answers by code, not by the model."""
+    effective = effective_definitions(config, overrides)
+    names = [
+        name for name in dict.fromkeys(normalize_metric_name(u) for u in used) if name in effective
+    ]
+    if not names:
+        return ""
+    parts = []
+    for name in names:
+        item = effective[name]
+        suffix = " (your definition)" if item["source"] == "user override" else ""
+        definition = item["definition"].rstrip(". ")
+        parts.append(f"**{name.replace('_', ' ')}**: {definition}{suffix}")
+    time = config.time
+    parts.append(f"**time**: {time.quarters} quarters, {time.timezone}")
+    return "Definitions used: " + "; ".join(parts)

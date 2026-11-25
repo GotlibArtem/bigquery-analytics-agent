@@ -57,3 +57,19 @@ def load_access_scope(user_id: str, config_path: Path) -> AccessScope:
 
     brands = None if entry.brands == ALL_BRANDS else frozenset(entry.brands)
     return AccessScope(user_id=user_id, display_name=entry.display_name, brands=brands)
+
+
+class AccessDirectory:
+    """Process-wide access map: one deployed agent serves every user.
+
+    Production: Firestore `access/{user_id}` synced from IdP groups, with a short cache.
+    """
+
+    def __init__(self, config_path: Path) -> None:
+        self.config_path = config_path
+        self.cache: dict[str, AccessScope] = {}
+
+    def scope_for(self, user_id: str) -> AccessScope:
+        if user_id not in self.cache:
+            self.cache[user_id] = load_access_scope(user_id, self.config_path)
+        return self.cache[user_id]

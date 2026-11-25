@@ -1,49 +1,51 @@
+import pytest
+
 from analytics_agent.resilience.budget import SQL_TOOL, TurnBudget
 
 
-def test_admit_within_budget_counts_calls() -> None:
-    budget = TurnBudget(max_tool_calls=3, max_sql_failures=2)
+@pytest.fixture
+def budget() -> TurnBudget:
+    return TurnBudget(max_llm_calls=4, max_tool_calls=3, max_sql_failures=2)
 
-    assert budget.admit("get_schema") is None
+
+def test_admit_within_budget_counts_calls(budget: TurnBudget) -> None:
+    assert budget.admit("describe_dataset") is None
     assert budget.admit(SQL_TOOL) is None
     assert budget.tool_calls == 2
 
 
-def test_admit_over_tool_budget_refuses() -> None:
-    budget = TurnBudget(max_tool_calls=2, max_sql_failures=5)
-    budget.admit("a")
-    budget.admit("b")
+def test_admit_over_tool_budget_refuses(budget: TurnBudget) -> None:
+    for name in ("a", "b", "c"):
+        budget.admit(name)
 
-    refusal = budget.admit("c")
+    refusal = budget.admit("d")
 
     assert refusal is not None
-    assert "answer with what you have" in refusal
-    assert budget.exhausted_events == 1
+    assert "answer now" in refusal
+    assert budget.refusals == 1
 
 
-def test_admit_after_max_sql_failures_refuses_only_sql() -> None:
-    budget = TurnBudget(max_tool_calls=10, max_sql_failures=2)
+def test_llm_budget_spent_refuses_tools_but_not_final_answer(budget: TurnBudget) -> None:
+    for _ in range(4):
+        budget.admit_llm()
+
+    assert budget.wrapping_up
+    assert budget.admit(SQL_TOOL) is not None
+    assert budget.admit("set_model_response") is None
+
+
+def test_admit_after_max_sql_failures_refuses_only_sql(budget: TurnBudget) -> None:
     for _ in range(2):
         budget.admit(SQL_TOOL)
         budget.record(SQL_TOOL, ok=False)
 
     assert budget.admit(SQL_TOOL) is not None
-    assert budget.admit("get_schema") is None
+    assert budget.admit("describe_dataset") is None
 
 
-def test_successful_queries_do_not_consume_correction_budget() -> None:
-    budget = TurnBudget(max_tool_calls=10, max_sql_failures=1)
+def test_successful_queries_do_not_consume_correction_budget(budget: TurnBudget) -> None:
     budget.admit(SQL_TOOL)
     budget.record(SQL_TOOL, ok=True)
 
     assert budget.admit(SQL_TOOL) is None
-
-
-def test_reset_starts_a_fresh_turn() -> None:
-    budget = TurnBudget(max_tool_calls=1, max_sql_failures=1)
-    budget.admit(SQL_TOOL)
-    budget.record(SQL_TOOL, ok=False)
-
-    budget.reset()
-
-    assert budget.admit(SQL_TOOL) is None
+    assert budget.snapshot()["sql_failures"] == 0

@@ -54,9 +54,12 @@ class Settings(BaseSettings):
     # --- Safety ---
     pseudonym_salt: SecretStr = SecretStr("")  # required: validated below, fails closed
 
-    # --- Budgets (per user turn) ---
+    # --- Budgets (per user turn, both agents together) ---
+    max_llm_calls_per_turn: int = 8  # then tools are refused and the model must answer
+    max_llm_calls_hard: int = 12  # ADK RunConfig backstop per invocation
+    max_tool_calls: int = 10
     max_sql_corrections: int = 3
-    max_tool_calls: int = 12
+    compaction_token_threshold: int = 30_000  # summarize older events beyond this
 
     # --- Reports / delete flow ---
     deletion_plan_ttl_s: int = 300

@@ -1,0 +1,38 @@
+"""Finalize the orchestrator's answer in code: definitions footer and grounding check.
+
+The client requires every answer to state the metric definitions it used. The model is
+told not to write them; the footer is built here from metrics.yaml plus the user's
+overrides, for exactly the metrics the analyst reported applying. Figures in the answer
+are checked against this turn's query results and flagged (traced), never blocked.
+"""
+
+import logging
+import re
+
+from analytics_agent.agents.deps import AgentDeps
+from analytics_agent.agents.grounding import ungrounded_figures
+from analytics_agent.agents.state import (
+    DEFINITIONS_USED,
+    METRIC_OVERRIDES,
+    StateLike,
+    turn_queries,
+)
+from analytics_agent.semantic.metrics import definitions_footer
+
+logger = logging.getLogger(__name__)
+
+MODEL_DEFINITIONS_LINE = re.compile(r"\n*\**definitions used:?\**.*\Z", re.IGNORECASE | re.DOTALL)
+
+
+def finalize_answer(deps: AgentDeps, text: str, state: StateLike, invocation_id: str) -> str:
+    body = MODEL_DEFINITIONS_LINE.sub("", text).rstrip()
+
+    ungrounded = ungrounded_figures(body, turn_queries(state, invocation_id))
+    if ungrounded:
+        logger.warning("answer_ungrounded_figures", extra={"figures": ungrounded})
+        deps.tracer.record(invocation_id, "grounding_check", "error", None, ungrounded=ungrounded)
+
+    footer = definitions_footer(
+        deps.metrics, state.get(METRIC_OVERRIDES) or {}, state.get(DEFINITIONS_USED) or []
+    )
+    return f"{body}\n\n{footer}" if footer else body

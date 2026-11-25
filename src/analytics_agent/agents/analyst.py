@@ -1,31 +1,34 @@
-"""Data Analyst agent: text-to-SQL with bounded self-correction, compact structured result.
+"""Data Analyst agent: text-to-SQL with bounded self-correction and a typed result.
 
-A separate agent (wrapped as an AgentTool) for context isolation: schemas, failed SQL and
-raw rows stay in its own short-lived context instead of the main conversation.
+A separate agent behind an AgentTool for context isolation: failed SQL, retries and raw
+rows stay in its short-lived nested session; the orchestrator only sees AnalysisResult.
 """
 
 from google.adk.agents import LlmAgent
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.models import BaseLlm
 
+from analytics_agent.agents.deps import AgentDeps
 from analytics_agent.agents.prompts import analyst_instruction
-from analytics_agent.agents.session import AgentSession
+from analytics_agent.agents.schemas import AnalysisRequest, AnalysisResult
 from analytics_agent.agents.tools import build_analyst_tools
 
 ANALYST_NAME = "data_analyst"
 
 
-def build_analyst(session: AgentSession, model: BaseLlm) -> LlmAgent:
-    def instruction(_: ReadonlyContext) -> str:
-        return analyst_instruction(session)  # re-rendered per call: picks up metric overrides
+def build_analyst(deps: AgentDeps, model: BaseLlm) -> LlmAgent:
+    def instruction(ctx: ReadonlyContext) -> str:
+        return analyst_instruction(deps, ctx)
 
     return LlmAgent(
         name=ANALYST_NAME,
         description=(
             "Answers one data question about sales, products, orders or customers by "
-            "querying the database. Input: a precise, self-contained analysis request."
+            "querying the database, and returns the finding, a table and the SQL used."
         ),
         model=model,
         instruction=instruction,
-        tools=list(build_analyst_tools(session)),
+        tools=list(build_analyst_tools(deps)),
+        input_schema=AnalysisRequest,
+        output_schema=AnalysisResult,
     )

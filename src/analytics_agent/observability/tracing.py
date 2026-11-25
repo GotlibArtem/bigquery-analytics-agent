@@ -1,9 +1,11 @@
 """OTel-style spans written to logs/traces.jsonl (content redacted).
 
-One trace per user turn; every span carries the turn's trace_id. Spans are written when
-they end, one JSON object per line, so a crash loses at most the open spans.
+One trace per user turn; the trace id is the ADK root invocation id, so it also links to
+ADK events and BigQuery job labels. Spans are written when they end, one JSON object per
+line, so a crash loses at most the open spans. The tracer holds no "current turn": every
+call names its trace explicitly, which keeps concurrent sessions apart.
 Production replaces this with ADK's OpenTelemetry export to Cloud Trace plus the BigQuery
-Agent Analytics plugin; the span names and attributes are kept compatible in spirit.
+Agent Analytics plugin.
 """
 
 import json
@@ -49,38 +51,16 @@ class Tracer:
         self.path = path
         self.clock = clock
         self.lock = threading.Lock()
-        self.turn: Span | None = None
-        self.active_tool_span_id: str | None = None  # parent for spans tools record
+        # Open tool spans by function_call_id, so a tool can parent the spans it records.
+        self.open_tool_spans: dict[str, Span] = {}
 
-    @property
-    def trace_id(self) -> str | None:
-        return self.turn.trace_id if self.turn else None
-
-    def start_turn(self, session_id: str, user_id: str, message: str) -> Span:
-        self.turn = Span(
-            trace_id=uuid.uuid4().hex[:16],
-            span_id=new_span_id(),
-            parent_id=None,
-            name="turn",
-            start=self.clock(),
-            attributes={"session_id": session_id, "user_id": user_id, "message": redact(message)},
-        )
-        return self.turn
-
-    def end_turn(self, status: str = "ok", **attributes: Any) -> None:
-        if self.turn is None:
-            return
-        self.turn.attributes.update(attributes)
-        self.finish(self.turn, status=status)
-        self.turn = None
-
-    def start_span(self, name: str, parent_id: str | None = None, **attributes: Any) -> Span:
-        trace_id = self.trace_id or "no-turn"
-        default_parent = self.turn.span_id if self.turn else None
+    def start_span(
+        self, trace_id: str, name: str, parent_id: str | None = None, **attributes: Any
+    ) -> Span:
         return Span(
             trace_id=trace_id,
-            span_id=new_span_id(),
-            parent_id=parent_id or default_parent,
+            span_id=uuid.uuid4().hex[:12],
+            parent_id=parent_id,
             name=name,
             start=self.clock(),
             attributes=attributes,
@@ -90,24 +70,26 @@ class Tracer:
         span.end = self.clock()
         span.status = status
         span.attributes.update(attributes)
-        self.write(span)
-
-    def record(
-        self, name: str, status: str = "ok", parent_id: str | None = None, **attributes: Any
-    ) -> None:
-        """A span with no duration of its own (a decision, a counter)."""
-        self.finish(self.start_span(name, parent_id=parent_id), status=status, **attributes)
-
-    def write(self, span: Span) -> None:
         line = json.dumps(span.to_record(), default=str, ensure_ascii=False)
         with self.lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as file:
                 file.write(line + "\n")
 
+    def record(
+        self,
+        trace_id: str,
+        name: str,
+        status: str = "ok",
+        parent_id: str | None = None,
+        **attributes: Any,
+    ) -> None:
+        """A span with no duration of its own (a decision, a check)."""
+        self.finish(self.start_span(trace_id, name, parent_id), status, **attributes)
 
-def new_span_id() -> str:
-    return uuid.uuid4().hex[:12]
+    def open_span_id(self, call_id: str | None) -> str | None:
+        span = self.open_tool_spans.get(call_id or "")
+        return span.span_id if span else None
 
 
 def load_spans(path: Path) -> list[dict[str, Any]]:

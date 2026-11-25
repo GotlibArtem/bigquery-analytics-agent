@@ -41,3 +41,11 @@ class ForbiddenFunctionError(SqlGuardError):
 
 class UnsupportedSqlError(SqlGuardError):
     pass
+
+
+class OutOfScopeBrandError(SqlGuardError):
+    pass
+
+
+class CustomerLevelDataError(SqlGuardError):
+    pass

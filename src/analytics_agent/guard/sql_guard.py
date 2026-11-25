@@ -15,10 +15,12 @@ from sqlglot.errors import ParseError, TokenError
 
 from analytics_agent.access.scope import AccessScope
 from analytics_agent.guard.exceptions import (
+    CustomerLevelDataError,
     ForbiddenColumnError,
     ForbiddenFunctionError,
     ForbiddenParameterError,
     NotReadOnlyError,
+    OutOfScopeBrandError,
     ReservedNameError,
     SelectStarError,
     SqlSyntaxError,
@@ -48,6 +50,10 @@ WRITE_NODES: tuple[type[exp.Expr], ...] = (
 # Built-ins that reveal the caller's identity or reach models / keys / external systems.
 FORBIDDEN_FUNCTIONS: tuple[type[exp.Expr], ...] = (exp.SessionUser, exp.CurrentUser)
 FORBIDDEN_FUNCTION_PREFIXES = ("AI", "ML")
+CUSTOMER_LEVEL_HINT = (
+    "Results may not list individual customers (re-identification risk). Aggregate them, "
+    "e.g. COUNT(DISTINCT customer_key), or return only the measures of a ranking."
+)
 
 
 @dataclass(frozen=True)
@@ -87,6 +93,8 @@ class GuardSql(BaseService[GuardedQuery]):
         self.check_functions(tree)
         self.check_columns(tree)
         self.check_no_star(tree)
+        self.check_brand_scope(tree)
+        self.check_customer_level(tree)
         self.apply_row_limit(tree)
         self.graft_scoped_ctes(tree)
 
@@ -210,6 +218,40 @@ class GuardSql(BaseService[GuardedQuery]):
                     "SELECT * is not allowed. List the columns you need explicitly."
                 )
 
+    def check_brand_scope(self, tree: exp.Expr) -> None:
+        """Explicit refusal for filters on brands outside the scope.
+
+        Not a security boundary (the scoped CTEs return no such rows anyway); it turns a
+        misleading empty result, and the probing queries it triggers, into a clear answer.
+        """
+        if self.scope.brands is None:
+            return
+        allowed = {brand.casefold() for brand in self.scope.brands}
+        outside = sorted({v for v in brand_literals(tree) if v.casefold() not in allowed})
+        if outside:
+            raise OutOfScopeBrandError(
+                f"Brand '{outside[0]}' is outside this user's access scope. "
+                f"Available brands: {', '.join(sorted(self.scope.brands))}."
+            )
+
+    def check_customer_level(self, tree: exp.Expr) -> None:
+        """The final result may not identify individual customers.
+
+        customer_key may be used inside the query (joins, CTEs, COUNT DISTINCT) but not
+        returned or grouped on in the outermost SELECT. Production adds BigQuery's
+        aggregation threshold policy (k distinct customers per group) at the engine.
+        """
+        for select in outer_selects(tree):
+            for projection in select.expressions:
+                for column in projection.find_all(exp.Column):
+                    if column.name.lower() == "customer_key" and not column.find_ancestor(
+                        exp.AggFunc
+                    ):
+                        raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
+            group = select.args.get("group")
+            if group and any(c.name.lower() == "customer_key" for c in group.find_all(exp.Column)):
+                raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
+
     # --- Rewrite -----------------------------------------------------------------------
 
     def apply_row_limit(self, tree: exp.Expr) -> None:
@@ -235,6 +277,37 @@ class GuardSql(BaseService[GuardedQuery]):
             ctes.extend(agent_with.expressions)
             recursive = bool(agent_with.args.get("recursive"))
         tree.set(key, exp.With(expressions=ctes, recursive=recursive))
+
+
+def brand_literals(tree: exp.Expr) -> set[str]:
+    """String literals compared with a brand column: =, IN, also under LOWER/UPPER."""
+    values: set[str] = set()
+    for node in tree.find_all(exp.EQ):
+        for side, other in ((node.this, node.expression), (node.expression, node.this)):
+            if is_brand_column(side) and isinstance(other, exp.Literal) and other.is_string:
+                values.add(other.this)
+    for in_node in tree.find_all(exp.In):
+        if is_brand_column(in_node.this):
+            values.update(
+                item.this
+                for item in in_node.expressions
+                if isinstance(item, exp.Literal) and item.is_string
+            )
+    return values
+
+
+def is_brand_column(node: exp.Expr | None) -> bool:
+    if isinstance(node, exp.Lower | exp.Upper):
+        node = node.this
+    return isinstance(node, exp.Column) and node.name.lower() == "brand"
+
+
+def outer_selects(tree: exp.Expr) -> list[exp.Select]:
+    if isinstance(tree, exp.Select):
+        return [tree]
+    if isinstance(tree, exp.SetOperation):
+        return outer_selects(tree.this) + outer_selects(tree.expression)
+    return []
 
 
 def visible_ctes(table: exp.Table, agent_ctes: AgentCtes) -> set[str]:

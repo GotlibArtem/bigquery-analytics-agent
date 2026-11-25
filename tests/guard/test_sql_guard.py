@@ -9,10 +9,12 @@ from sqlglot import exp
 
 from analytics_agent.access.scope import AccessScope
 from analytics_agent.guard.exceptions import (
+    CustomerLevelDataError,
     ForbiddenColumnError,
     ForbiddenFunctionError,
     ForbiddenParameterError,
     NotReadOnlyError,
+    OutOfScopeBrandError,
     ReservedNameError,
     SelectStarError,
     SqlSyntaxError,
@@ -414,3 +416,67 @@ def test_guard_customers_expose_signup_month_not_exact_timestamp(
         if cte.alias == "customers"
     )
     assert "DATE_TRUNC" in customers_cte.sql(dialect="bigquery")
+
+
+# --- Out-of-scope brands and customer-level rows (agent-flow review, 2026-11-25) ----
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT SUM(oi.sale_price) AS r FROM order_items oi JOIN products p "
+        "ON p.id = oi.product_id WHERE p.brand = 'Columbia'",
+        'SELECT brand, COUNT(*) AS n FROM products WHERE brand IN ("Levi\'s", "Columbia") '
+        "GROUP BY 1",
+        "SELECT COUNT(*) AS n FROM products WHERE LOWER(brand) = 'columbia'",
+    ],
+    ids=["equality", "in-list", "lower"],
+)
+def test_guard_filter_on_other_brand_is_rejected_with_scope(
+    sql: str, manager_scope: AccessScope
+) -> None:
+    with pytest.raises(OutOfScopeBrandError) as exc_info:
+        guard(sql, manager_scope)
+
+    assert "Calvin Klein" in str(exc_info.value)
+
+
+def test_guard_filter_on_own_brand_any_case_is_allowed(manager_scope: AccessScope) -> None:
+    result = guard('SELECT COUNT(*) AS n FROM products WHERE brand = "levi\'s"', manager_scope)
+
+    assert result.tables == frozenset({"products"})
+
+
+def test_guard_ceo_may_filter_any_brand(ceo_scope: AccessScope) -> None:
+    result = guard("SELECT COUNT(*) AS n FROM products WHERE brand = 'Columbia'", ceo_scope)
+
+    assert result.tables == frozenset({"products"})
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT customer_key, age, state FROM customers",
+        "SELECT c.customer_key, SUM(oi.sale_price) AS spend FROM order_items oi "
+        "JOIN customers c USING (customer_key) GROUP BY 1",
+        "SELECT age, COUNT(*) AS n FROM customers GROUP BY customer_key, age",
+        "SELECT customer_key FROM orders UNION ALL SELECT customer_key FROM order_items",
+    ],
+    ids=["raw-rows", "per-customer-spend", "group-by-key", "union"],
+)
+def test_guard_customer_level_output_is_rejected(sql: str, manager_scope: AccessScope) -> None:
+    with pytest.raises(CustomerLevelDataError):
+        guard(sql, manager_scope)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT state, COUNT(DISTINCT customer_key) AS buyers FROM customers GROUP BY state",
+        "WITH spend AS (SELECT customer_key, SUM(sale_price) AS s FROM order_items "
+        "GROUP BY customer_key) SELECT s FROM spend ORDER BY s DESC LIMIT 5",
+    ],
+    ids=["aggregated", "anonymous-ranking"],
+)
+def test_guard_aggregated_customer_data_is_allowed(sql: str, manager_scope: AccessScope) -> None:
+    assert guard(sql, manager_scope).sql
