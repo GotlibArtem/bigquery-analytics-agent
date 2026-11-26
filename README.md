@@ -180,7 +180,7 @@ Measured on a free AI Studio key, 24–26 November 2026:
 - When Gemini is rate-limited or overloaded, the agent retries, falls back to the other
   model, and otherwise tells you whether to try again in a minute or the daily quota is
   used up. It does not crash the session.
-- Running the full eval suite uses about 40 requests per run of all scenarios.
+- Running the full eval suite uses about 40 requests per pass over all scenarios.
 
 For higher limits, switch Gemini to Vertex AI with no code changes:
 `AGENT_USE_VERTEXAI=true` in `.env` (uses your gcloud credentials, no API key).
@@ -189,7 +189,7 @@ Model names are configurable: `AGENT_MODEL`, `AGENT_FALLBACK_MODELS`.
 ## Tests and evals
 
 ```bash
-uv run pytest                    # 286 unit and runner-level tests, no network, no quota
+uv run pytest                    # 288 unit and runner-level tests, no network, no quota
 uv run pytest -m integration     # 16 tests against real BigQuery (needs ADC)
 uv run analytics-agent eval      # 12 behavioural scenarios against the real model
 uv run ruff check . && uv run mypy src
@@ -209,16 +209,18 @@ Three layers, matching [design.md §6.6](docs/design.md):
 
 Latest scorecards, with full transcripts, are in [evals/results/](evals/results/):
 
-| Model | Suite | Runs per scenario | Scenarios passing every run | Checks |
+| Model | Runs per scenario | Scenarios passing every run | Checks | Avg turn |
 |---|---|---|---|---|
-| `gemini-3.5-flash-lite` | 11 scenarios (before the report scenario was added) | 2 | 11/11 | 166/166 |
-| `claude-haiku-5-5` (development) | 12 scenarios | 2 | 10/12 | 181/184 |
+| `gemini-3.5-flash-lite` | 3 | 11/12 | 275/276 | 2.9 LLM calls, 3.8 s |
+| `claude-haiku-5-5` (development) | 2 | 10/12 | 181/184 | 3.1 LLM calls, 7.3 s |
 
-The Gemini scorecard predates the report scenario and the last round of fixes; a fresh
-12-scenario Gemini run needs the next day's free quota (`uv run analytics-agent eval
---runs 2` reproduces it). The failed checks in the Claude run are a report missing its
-"Executive summary" heading once, and two figures the grounding check listed as
-unverified. Transcripts of every scenario are in the scorecard files.
+The one failed check on Gemini is in the report scenario: in one run of three, the
+grounding check listed a figure the model had derived itself as "not verified against
+the query results". That is the check working as designed, and the residual risk it
+covers is described in design.md §10. The Claude run predates the last grounding
+improvements. Transcripts of every scenario are in the scorecard files.
+
+The Gemini run used 123 requests and about 310k tokens for 36 scenario runs.
 
 ## Project layout
 

@@ -2,8 +2,8 @@
 
 A figure is grounded if it equals, at the displayed precision or within 0.1%:
 - a value returned by a query, or a column sum (the totals the query tool computes);
-- a simple derivation within one column: a value's share of the column sum, the
-  difference between two values, or the percentage change between two values.
+- a simple derivation: a value's share of its column sum; the difference or percentage
+  change between two values of one column, or between two columns in the same row.
 Ratios from SQL shown as percentages (0.036 -> 3.6) and truncated decimals are accepted.
 
 Flags, never blocks: the answer is still shown, with the unverified figures listed, so
@@ -51,22 +51,39 @@ def extract_figures(text: str) -> list[tuple[str, float, float]]:
 
 
 def source_values(queries: Iterable[Mapping[str, Any]]) -> tuple[list[float], list[float]]:
-    """(raw, derived): returned values and column sums; one-step derivations per column."""
+    """(raw, derived): returned values and column sums; one-step derivations."""
     raw: list[float] = []
     derived: list[float] = []
+    by_name: dict[str, list[float]] = {}
     for query in queries:
-        for column in (query.get("numbers") or {}).values():
+        numbers: Mapping[str, list[float]] = query.get("numbers") or {}
+        for name, column in numbers.items():
             total = sum(column)
             raw.extend(column)
             raw.append(total)
             if total and len(column) > 1:
                 derived.extend(value / total * 100 for value in column)
-            if len(column) <= MAX_VALUES_FOR_PAIRS:
-                for a, b in permutations(column, 2):
-                    derived.append(a - b)
-                    if b:
-                        derived.append((a - b) / b * 100)
+            by_name.setdefault(name, []).extend(column)
+        # Row-wise: difference and change between two columns (q2_revenue vs q3_revenue).
+        for left, right in permutations(numbers.values(), 2):
+            if len(left) == len(right) <= MAX_VALUES_FOR_PAIRS:
+                derived.extend(pair_derivations(zip(left, right, strict=True)))
+    # Within a column, pooled across this turn's queries: comparing the revenue of two
+    # periods fetched by two analyst calls is as legitimate as within one result.
+    for column in by_name.values():
+        if len(column) <= MAX_VALUES_FOR_PAIRS:
+            derived.extend(pair_derivations(permutations(column, 2)))
     return [abs(v) for v in raw], [abs(v) for v in derived]
+
+
+def pair_derivations(pairs: Iterable[tuple[float, float]]) -> list[float]:
+    """Difference and percentage change for each (a, b)."""
+    values: list[float] = []
+    for a, b in pairs:
+        values.append(a - b)
+        if b:
+            values.append((a - b) / b * 100)
+    return values
 
 
 def ungrounded_figures(text: str, queries: Iterable[Mapping[str, Any]]) -> list[str]:

@@ -94,3 +94,20 @@ def test_growth_ratio_above_one_shown_as_percentage_is_grounded() -> None:
 
     assert ungrounded_figures("Revenue grew 121.9%.", queries) == []
     assert ungrounded_figures("Revenue grew by 121.9 units.", queries) == ["121.9"]
+
+
+def test_change_between_two_columns_of_a_row_is_grounded() -> None:
+    queries = [{"numbers": {"q2_revenue": [7998.66, 3610.53], "q3_revenue": [8943.71, 8813.94]}}]
+
+    text = "Columbia grew 11.8% and The North Face 144.1%; an invented 55.5% did not happen."
+
+    assert ungrounded_figures(text, queries) == ["55.5%"]
+
+
+def test_change_between_same_column_of_two_queries_is_grounded() -> None:
+    queries = [
+        {"numbers": {"revenue": [7998.66, 3610.53]}},  # Q2, from one analyst call
+        {"numbers": {"revenue": [8943.71, 8813.94]}},  # Q3, from another
+    ]
+
+    assert ungrounded_figures("Columbia grew 11.8% and The North Face 144.1%.", queries) == []

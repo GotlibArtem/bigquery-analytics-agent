@@ -534,7 +534,7 @@ Scorecards with full transcripts are in `evals/results/`. The current numbers ar
 
 **Checking that a report answers the user's intent:**
 1. Before heavy analysis, the agent restates its interpretation of an ambiguous question, or asks one clarifying question.
-2. A **grounding check** compares every figure in the answer with this turn's query results. A figure is accepted if it is a returned value, a column sum, or a one-step derivation within a column (share of the total, difference, percentage change); rounding and truncation are tolerated. It flags rather than blocks: the answer is shown with a line listing the figures that could not be verified, so the user knows what to double-check, and the flag is traced and counted in `/metrics`. In the evals it caught a real error: a report in which the model had added two brands' revenue itself and got it wrong.
+2. A **grounding check** compares every figure in the answer with this turn's query results. A figure is accepted if it is a returned value, a column sum, or a one-step derivation (share of the column total; difference or percentage change between two values of a column, or between two columns of a row); rounding and truncation are tolerated. It flags rather than blocks: the answer is shown with a line listing the figures that could not be verified, so the user knows what to double-check, and the flag is traced and counted in `/metrics`. In the evals it caught a real error: a report in which the model had added two brands' revenue itself and got it wrong.
 3. The typed analyst request carries explicit metrics, dates and breakdowns, so a misread intent is visible in the trace.
 4. In production: the judge scores intent match offline and on a sample online, plus explicit feedback (👍/👎).
 
