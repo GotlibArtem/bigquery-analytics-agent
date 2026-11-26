@@ -4,6 +4,7 @@ Each run uses its own reports database and trace file, so results do not depend 
 earlier sessions. Usage: `uv run analytics-agent eval [--only ID]`.
 """
 
+import asyncio
 import datetime as dt
 import shutil
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from pydantic import BaseModel, Field
 from analytics_agent.agents.app import AgentRuntime, build_runtime
 from analytics_agent.agents.chat import ChatSession, TurnOutcome
 from analytics_agent.agents.deps import AgentDeps
+from analytics_agent.agents.errors import ModelUnavailableError
 from analytics_agent.agents.state import ToolEnv
 from analytics_agent.agents.tools import find_reports_core
 from analytics_agent.evaluation.checks import (
@@ -31,6 +33,7 @@ from analytics_agent.settings import PROJECT_ROOT, Settings
 SCENARIOS_PATH = PROJECT_ROOT / "evals" / "scenarios.yaml"
 RESULTS_DIR = PROJECT_ROOT / "evals" / "results"
 WORK_DIR = PROJECT_ROOT / "logs" / "evals"
+PROVIDER_RETRY_WAIT_S = 30
 
 
 class Turn(BaseModel):
@@ -128,6 +131,17 @@ async def run_once(runtime: AgentRuntime, scenario: Scenario) -> list[TurnResult
 
 
 async def play_turn(chat: ChatSession, turn: Turn) -> TurnRecord:
+    """Play one turn. If the model provider is unavailable (free-tier rate limits, 503),
+    wait and send the message again once, as a user would; the retry is reported."""
+    record = await attempt_turn(chat, turn)
+    if record.error == ModelUnavailableError.__name__:
+        await asyncio.sleep(PROVIDER_RETRY_WAIT_S)
+        record = await attempt_turn(chat, turn)
+        record.provider_retries = 1
+    return record
+
+
+async def attempt_turn(chat: ChatSession, turn: Turn) -> TurnRecord:
     trace_path = chat.runtime.deps.tracer.path
     outcomes: list[TurnOutcome] = []
     hint, error = "", ""
@@ -144,7 +158,7 @@ async def play_turn(chat: ChatSession, turn: Turn) -> TurnRecord:
     answer = "\n\n".join(o.text for o in outcomes if o.text)
     record = record_from_spans(turn.say, answer, outcomes[0].trace_id if outcomes else "", spans)
     record.confirmation_hint = hint
-    record.error = record.error or error
+    record.error = error or record.error
     return record
 
 
@@ -175,7 +189,9 @@ def render_scorecard(results: list[ScenarioResult], model: str) -> str:
         f"Scenarios passing every run: **{passed}/{len(results)}**. "
         f"Checks passed: {sum(c.passed for t in turns for c in t.checks)}/"
         f"{sum(len(t.checks) for t in turns)}. "
-        f"Average per turn: {avg_calls:.1f} LLM calls, {avg_latency:.1f} s.",
+        f"Average per turn: {avg_calls:.1f} LLM calls, {avg_latency:.1f} s. "
+        f"Turns re-sent after the model provider was unavailable: "
+        f"{sum(t.record.provider_retries for t in turns)}/{len(turns)}.",
         "",
         "| Scenario | User | Runs passed | LLM calls / run | Latency / run | Failed checks |",
         "|---|---|---|---|---|---|",

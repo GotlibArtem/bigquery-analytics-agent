@@ -45,3 +45,15 @@ def test_rounding_within_a_tenth_of_a_percent_is_not_flagged() -> None:
 
     assert ungrounded_figures("Q3 revenue was $17,203.", queries) == []
     assert ungrounded_figures("Q3 revenue was $17,250.", queries) == ["$17,250"]
+
+
+def test_ratio_from_sql_shown_as_percentage_is_grounded() -> None:
+    queries = [{"numbers": {"growth": [0.0362, 0.21]}}]
+
+    assert ungrounded_figures("Active grew 3.6 and Sweaters 21.0 points.", queries) == []
+
+
+def test_truncated_decimal_is_grounded() -> None:
+    queries = [{"numbers": {"growth_pct": [21.07, -6.68]}}]
+
+    assert ungrounded_figures("Up 21.0 and down 6.6 points.", queries) == []

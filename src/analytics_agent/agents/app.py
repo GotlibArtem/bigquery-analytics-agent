@@ -60,7 +60,7 @@ def build_llm(name: str, settings: Settings) -> BaseLlm:
     client_kwargs["http_options"] = types.HttpOptions(timeout=int(settings.model_timeout_s * 1000))
     return Gemini(
         model=name,
-        retry_options=types.HttpRetryOptions(attempts=2, initial_delay=1.0, max_delay=4.0),
+        retry_options=types.HttpRetryOptions(attempts=3, initial_delay=1.0, max_delay=6.0),
         client_kwargs=client_kwargs,
     )
 

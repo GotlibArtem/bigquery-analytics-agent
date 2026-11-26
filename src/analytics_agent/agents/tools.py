@@ -18,8 +18,10 @@ from analytics_agent.agents.state import (
     METRIC_OVERRIDES,
     REPORTED_UPTO,
     ToolEnv,
+    numeric_columns,
     queries_since_report,
     record_query,
+    turn_queries,
 )
 from analytics_agent.exceptions import AppError
 from analytics_agent.guard.logical_schema import JOIN_KEYS, LOGICAL_TABLES
@@ -70,6 +72,14 @@ def run_query_core(env: ToolEnv, sql: str, purpose: str) -> ToolResult:
     tracer = env.deps.tracer
     parent = tracer.open_span_id(env.call_id)
     settings = env.deps.settings
+    repeated = find_repeat(env, sql)
+    if repeated is not None:
+        # A deterministic stop for small models that loop on a query that already worked.
+        return {
+            "status": "duplicate",
+            "detail": f"You already ran this exact query in this turn ({repeated} rows). "
+            "Use that result and return your answer now.",
+        }
     try:
         guarded = GuardSql(
             sql=sql,
@@ -127,11 +137,34 @@ def run_query_core(env: ToolEnv, sql: str, purpose: str) -> ToolResult:
         "rows": list(shown),
         "row_count": len(result.rows),
         "more_rows_exist": result.truncated or len(result.rows) > len(shown),
+        # Totals computed in code, so the model never adds numbers up itself.
+        "column_sums": column_sums(result.columns, result.rows),
         "data_notice": DATA_NOTICE,
     }
     if not result.rows:
         response["hint"] = EMPTY_RESULT_HINT
     return response
+
+
+def find_repeat(env: ToolEnv, sql: str) -> int | None:
+    """Row count of an identical query already run in this turn, else None."""
+    wanted = normalize_sql(sql)
+    for query in turn_queries(env.state, env.invocation_id):
+        if normalize_sql(query["sql"]) == wanted:
+            return int(query["row_count"])
+    return None
+
+
+def normalize_sql(sql: str) -> str:
+    return " ".join(sql.split()).rstrip("; ").lower()
+
+
+def column_sums(columns: tuple[str, ...], rows: tuple[dict[str, Any], ...]) -> dict[str, float]:
+    return {
+        column: round(sum(values), 2)
+        for column, values in numeric_columns(columns, rows).items()
+        if len(values) > 1
+    }
 
 
 def describe_dataset_core(env: ToolEnv) -> ToolResult:

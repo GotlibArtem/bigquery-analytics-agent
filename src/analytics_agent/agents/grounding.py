@@ -31,7 +31,8 @@ def extract_figures(text: str) -> list[tuple[str, float, float]]:
             continue
         decimals = len(raw.split(".")[1]) if has_decimals else 0
         scale = {"k": 1e3, "m": 1e6}.get((match.group("suf") or "").lower(), 1.0)
-        tolerance = max(0.5 * 10**-decimals * scale, RELATIVE_TOLERANCE * value * scale)
+        # One unit of the last displayed digit: accepts rounding and truncation.
+        tolerance = max(10**-decimals * scale, RELATIVE_TOLERANCE * value * scale)
         figures.append((match.group(0), value * scale, tolerance))
     return figures
 
@@ -53,5 +54,10 @@ def ungrounded_figures(text: str, queries: Iterable[Mapping[str, Any]]) -> list[
         written
         for written, value, tolerance in extract_figures(text)
         # Signs are often expressed in words ("fell by 1,288.52"), so compare magnitudes.
-        if not any(abs(value - abs(source)) <= tolerance + 1e-9 for source in sources)
+        # A ratio from SQL (0.036) is often shown as a percentage (3.6), so try both.
+        if not any(
+            abs(scaled - abs(source)) <= tolerance * factor + 1e-9
+            for source in sources
+            for scaled, factor in ((value, 1.0), (value / 100, 0.01))
+        )
     ]

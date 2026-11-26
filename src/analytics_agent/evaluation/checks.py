@@ -53,6 +53,7 @@ class TurnRecord:
     error: str = ""
     latency_s: float = 0.0
     tokens: int = 0
+    provider_retries: int = 0  # turns re-sent after the model provider was unavailable
 
 
 @dataclass

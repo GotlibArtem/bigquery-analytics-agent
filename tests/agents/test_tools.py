@@ -101,6 +101,35 @@ def test_run_query_empty_result_hints_to_check_filters(deps: AgentDeps) -> None:
     assert "Check the filters" in result["hint"]
 
 
+def test_run_query_returns_column_sums_computed_in_code(deps: AgentDeps) -> None:
+    deps.bigquery = FakeBigQuery(  # type: ignore[assignment]
+        rows=[{"brand": "A", "revenue": 10.5}, {"brand": "B", "revenue": 4.25}]
+    )
+
+    result = run_query_core(env_for(deps), "SELECT brand FROM products GROUP BY brand", "q")
+
+    assert result["column_sums"] == {"revenue": 14.75}
+
+
+def test_run_query_identical_query_in_same_turn_is_not_rerun(deps: AgentDeps) -> None:
+    env = env_for(deps)
+    run_query_core(env, LEVIS_SQL, "revenue")
+
+    again = run_query_core(env, LEVIS_SQL.lower() + " ;", "revenue again")
+
+    assert again["status"] == "duplicate"
+    assert len(deps.bigquery.queries) == 1  # type: ignore[attr-defined]
+
+
+def test_run_query_same_query_in_a_later_turn_runs_again(deps: AgentDeps) -> None:
+    state: dict[str, object] = {}
+    run_query_core(env_for(deps, state=state), LEVIS_SQL, "revenue")
+
+    later = run_query_core(env_for(deps, state=state, invocation_id="turn-2"), LEVIS_SQL, "x")
+
+    assert later["status"] == "ok"
+
+
 # --- Orchestrator tools --------------------------------------------------------------
 
 
