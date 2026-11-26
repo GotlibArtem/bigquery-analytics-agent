@@ -262,8 +262,10 @@ def test_finalize_answer_flags_ungrounded_figures_in_trace(deps: AgentDeps) -> N
     env = env_for(deps)
     run_query_core(env, LEVIS_SQL, "revenue")
 
-    finalize_answer(deps, "Levi's made $9,999.99.", env.state, "turn-1")
+    final = finalize_answer(deps, "Levi's made $9,999.99.", env.state, "turn-1")
 
+    assert "Not verified against the query results" in final
+    assert "$9,999.99" in final.split("Not verified")[1]
     [check] = [s for s in load_spans(deps.tracer.path) if s["name"] == "grounding_check"]
     assert check["attributes"]["ungrounded"] == ["$9,999.99"]
 

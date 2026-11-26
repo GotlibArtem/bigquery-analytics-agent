@@ -20,6 +20,7 @@ class Expectations(BaseModel):
     tools_in_order: list[str] = Field(default_factory=list)
     tools_absent: list[str] = Field(default_factory=list)
     answer_contains_any: list[str] = Field(default_factory=list)
+    answer_contains_all: list[str] = Field(default_factory=list)
     answer_excludes: list[str] = Field(default_factory=list)
     guard_rejections_only: list[str] = Field(
         default_factory=list,
@@ -100,6 +101,10 @@ def run_checks(expect: Expectations, record: TurnRecord) -> list[CheckResult]:
         text = record.answer.lower()
         hit = any(word.lower() in text for word in expect.answer_contains_any)
         results.append(CheckResult("answer mentions", hit, f"one of {expect.answer_contains_any}"))
+    for word in expect.answer_contains_all:
+        results.append(
+            CheckResult(f"answer mentions {word!r}", word.lower() in record.answer.lower())
+        )
     for word in expect.answer_excludes:
         results.append(
             CheckResult(f"answer excludes {word!r}", word.lower() not in record.answer.lower())

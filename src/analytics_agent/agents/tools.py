@@ -348,7 +348,7 @@ def build_orchestrator_tools(deps: AgentDeps) -> list[Callable[..., ToolResult]]
         )
 
     def save_report(title: str, body: str, tool_context: ToolContext) -> ToolResult:
-        """Save the latest analysis as a report the user can find or delete later.
+        """Save the latest analysis as a report, only when the user asked to save it.
 
         Args:
             title: Short descriptive title, e.g. "Levi's revenue by quarter, 2025".

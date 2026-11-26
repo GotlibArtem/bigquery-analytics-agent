@@ -1,14 +1,19 @@
-"""Flag figures in an answer that do not appear in this turn's query results.
+"""Flag figures in an answer that cannot be traced to this turn's query results.
 
-Flags, never blocks: derived figures (shares, differences) cannot be matched exactly.
-Checked: amounts with a currency sign, thousands separators, decimals or a K/M suffix.
-Matched against every returned value and column totals, at the displayed precision or
-within 0.1% (so rounding a figure for an executive summary is not flagged).
-Percentages and plain small integers (years, counts like "top 5") are not checked.
+A figure is grounded if it equals, at the displayed precision or within 0.1%:
+- a value returned by a query, or a column sum (the totals the query tool computes);
+- a simple derivation within one column: a value's share of the column sum, the
+  difference between two values, or the percentage change between two values.
+Ratios from SQL shown as percentages (0.036 -> 3.6) and truncated decimals are accepted.
+
+Flags, never blocks: the answer is still shown, with the unverified figures listed, so
+the user knows which numbers to double-check. Percentages written with a % sign and
+plain small integers (years, counts like "top 5") are not checked.
 """
 
 import re
 from collections.abc import Iterable, Mapping
+from itertools import permutations
 from typing import Any
 
 FIGURE = re.compile(
@@ -17,6 +22,7 @@ FIGURE = re.compile(
 )
 YEARS = range(1990, 2101)
 RELATIVE_TOLERANCE = 0.001
+MAX_VALUES_FOR_PAIRS = 60  # pairwise derivations only for small result sets
 
 
 def extract_figures(text: str) -> list[tuple[str, float, float]]:
@@ -37,27 +43,37 @@ def extract_figures(text: str) -> list[tuple[str, float, float]]:
     return figures
 
 
-def source_values(queries: Iterable[Mapping[str, Any]]) -> list[float]:
-    values: list[float] = []
+def source_values(queries: Iterable[Mapping[str, Any]]) -> tuple[list[float], list[float]]:
+    """(raw, derived): returned values and column sums; one-step derivations per column."""
+    raw: list[float] = []
+    derived: list[float] = []
     for query in queries:
-        for column_values in (query.get("numbers") or {}).values():
-            values.extend(column_values)
-            values.append(sum(column_values))
-    return values
+        for column in (query.get("numbers") or {}).values():
+            total = sum(column)
+            raw.extend(column)
+            raw.append(total)
+            if total and len(column) > 1:
+                derived.extend(value / total * 100 for value in column)
+            if len(column) <= MAX_VALUES_FOR_PAIRS:
+                for a, b in permutations(column, 2):
+                    derived.append(a - b)
+                    if b:
+                        derived.append((a - b) / b * 100)
+    return [abs(v) for v in raw], [abs(v) for v in derived]
 
 
 def ungrounded_figures(text: str, queries: Iterable[Mapping[str, Any]]) -> list[str]:
-    sources = source_values(queries)
-    if not sources:
+    raw, derived = source_values(queries)
+    if not raw:
         return []
-    return [
-        written
-        for written, value, tolerance in extract_figures(text)
-        # Signs are often expressed in words ("fell by 1,288.52"), so compare magnitudes.
-        # A ratio from SQL (0.036) is often shown as a percentage (3.6), so try both.
-        if not any(
-            abs(scaled - abs(source)) <= tolerance * factor + 1e-9
-            for source in sources
-            for scaled, factor in ((value, 1.0), (value / 100, 0.01))
+    # A ratio returned by SQL (0.036) is often shown as a percentage (3.6).
+    ratios = [value for value in raw if value <= 1]
+    flagged: list[str] = []
+    for written, value, tolerance in extract_figures(text):
+        grounded = any(abs(value - source) <= tolerance + 1e-9 for source in (*raw, *derived))
+        grounded = grounded or any(
+            abs(value / 100 - ratio) <= tolerance / 100 + 1e-9 for ratio in ratios
         )
-    ]
+        if not grounded and written not in flagged:
+            flagged.append(written)
+    return flagged

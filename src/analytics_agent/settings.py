@@ -32,11 +32,12 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("AGENT_GOOGLE_API_KEY", "GOOGLE_API_KEY"),
     )
-    # Free-tier reality (measured 2026-11-24..26): flash-lite answers in ~1 s and is not
-    # under the 20 requests/day cap; flash queues for 60-80 s, often returns 503 and is
-    # capped at 20/day. So lite is primary, and the first fallback is another lite route.
+    # Free tier, measured 2026-11-24..26: flash-lite answers in ~1 s with 500 requests/day
+    # (about 120 analytics questions); flash queues for 60-80 s, often returns 503 and is
+    # capped at 20 requests/day. So lite is primary and flash is only a fallback.
+    # ("gemini-flash-lite-latest" is the same model and quota, so it is no fallback.)
     model: str = "gemini-3.5-flash-lite"
-    fallback_models: list[str] = ["gemini-flash-lite-latest", "gemini-3.5-flash"]
+    fallback_models: list[str] = ["gemini-3.5-flash"]
     model_timeout_s: float = 90.0  # per model request; a hung call must not hang the turn
     # Gemini backend: AI Studio API key (prototype default) or Vertex AI (production path:
     # IAM instead of keys, regional residency, higher quotas). Same code, config only.

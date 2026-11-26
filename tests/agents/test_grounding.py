@@ -57,3 +57,21 @@ def test_truncated_decimal_is_grounded() -> None:
     queries = [{"numbers": {"growth_pct": [21.07, -6.68]}}]
 
     assert ungrounded_figures("Up 21.0 and down 6.6 points.", queries) == []
+
+
+def test_share_difference_and_change_within_a_column_are_grounded() -> None:
+    queries = [{"numbers": {"revenue": [17293.97, 5652.31]}}]
+    text = (
+        "Calvin Klein has a 75.37 share and Levi's 24.63; the gap is $11,641.66, "
+        "so Calvin Klein is 205.96 higher in relative terms."
+    )
+
+    assert ungrounded_figures(text, queries) == []
+
+
+def test_wrong_subset_sum_is_still_flagged_once() -> None:
+    queries = [{"numbers": {"revenue": [4231.04, 4602.21, 8943.71, 8813.94]}}]
+
+    flagged = ungrounded_figures("Q3 2025 was $8,841.59. Again: $8,841.59.", queries)
+
+    assert flagged == ["$8,841.59"]

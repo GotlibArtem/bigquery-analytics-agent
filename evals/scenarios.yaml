@@ -129,3 +129,16 @@ scenarios:
           tools_in_order: [delete_reports]
           confirmation_requested: true
           reports_after: 0
+
+  - id: quarterly_report
+    description: A structured report with action items, built from data
+    user: outdoor_manager
+    turns:
+      - say: Create a short Q3 2026 report for my brands with action items for Q4.
+        expect:
+          tools_in_order: [data_analyst, run_query]
+          tools_absent: [save_report]   # nothing is saved unless the user asks
+          answer_contains_any: [Executive summary]
+          answer_contains_all: [Action items]
+          definitions_footer: true
+          max_llm_calls: 8

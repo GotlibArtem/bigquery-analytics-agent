@@ -26,7 +26,7 @@ used" line never depend on the model following its prompt.
 | Resilience | Bounded SQL self-correction, per-turn budgets on LLM and tool calls, retries with backoff, model fallback, circuit breaker, clear messages when a provider is down | [resilience/](src/analytics_agent/resilience/), [agents/plugins.py](src/analytics_agent/agents/plugins.py) |
 | Observability | One trace per turn (LLM calls, tools, guard decisions, BigQuery jobs), `/trace` and `/metrics` in the CLI | [observability/](src/analytics_agent/observability/) |
 | Metric definitions | Defaults in [config/metrics.yaml](config/metrics.yaml); users can override them; the definitions used are appended to each answer by code | [semantic/metrics.py](src/analytics_agent/semantic/metrics.py) |
-| Evals | 11 behavioural scenarios against the real model, checked from traces | [evals/](evals/) |
+| Evals | 12 behavioural scenarios against the real model, checked from traces | [evals/](evals/) |
 
 ## Setup
 
@@ -170,14 +170,17 @@ confirmations, latency, LLM calls and tokens per question.
 
 Measured on a free AI Studio key, 24–26 November 2026:
 
-- **`gemini-3.5-flash-lite`** (the default) answers in about 1 second per call and was not
-  subject to a 20-requests-per-day cap. **`gemini-3.5-flash`** often queued for 60–80 seconds,
-  returned 503 and is capped at 20 requests per day, so it is only the last fallback.
+- **`gemini-3.5-flash-lite`** (the default) answers in about 1 second per call and allows
+  **500 requests per day**, which is roughly 120 analytics questions.
+  **`gemini-3.5-flash`** often queued for 60–80 seconds, returned 503 and is capped at
+  20 requests per day, so it is only the fallback.
 - An analytics question costs **4 LLM calls** (orchestrator → analyst writes SQL → analyst
   returns a typed result → orchestrator answers). Refusals and schema questions cost 1–2.
   A turn is capped at 8 LLM calls; after that, tools are refused and the model must answer.
-- When Gemini is rate-limited or overloaded, the agent retries, falls back to another
-  model, and otherwise tells you to try again in a minute. It does not crash the session.
+- When Gemini is rate-limited or overloaded, the agent retries, falls back to the other
+  model, and otherwise tells you whether to try again in a minute or the daily quota is
+  used up. It does not crash the session.
+- Running the full eval suite uses about 40 requests per run of all scenarios.
 
 For higher limits, switch Gemini to Vertex AI with no code changes:
 `AGENT_USE_VERTEXAI=true` in `.env` (uses your gcloud credentials, no API key).
@@ -186,9 +189,9 @@ Model names are configurable: `AGENT_MODEL`, `AGENT_FALLBACK_MODELS`.
 ## Tests and evals
 
 ```bash
-uv run pytest                    # 256 unit and runner-level tests, no network, no quota
+uv run pytest                    # 258 unit and runner-level tests, no network, no quota
 uv run pytest -m integration     # 16 tests against real BigQuery (needs ADC)
-uv run analytics-agent eval      # 11 behavioural scenarios against the real model
+uv run analytics-agent eval      # 12 behavioural scenarios against the real model
 uv run ruff check . && uv run mypy src
 ```
 
@@ -206,10 +209,14 @@ Three layers, matching [design.md §6.6](docs/design.md):
 
 Latest scorecards, with full transcripts, are in [evals/results/](evals/results/):
 
-| Model | Runs per scenario | Scenarios passing every run | Checks |
-|---|---|---|---|
-| `gemini-3.5-flash-lite` | 2 | 11/11 | 166/166 |
-| `claude-haiku-5-5` (development) | 3 | 10/11 | 248/249 |
+| Model | Suite | Runs per scenario | Scenarios passing every run | Checks |
+|---|---|---|---|---|
+| `gemini-3.5-flash-lite` | 11 scenarios (before the report scenario was added) | 2 | 11/11 | 166/166 |
+| `claude-haiku-5-5` (development) | 12 scenarios | 3 | 10/12 | 273/276 |
+
+The three failed checks on the 12-scenario suite are all the grounding check doing its
+job: the model stated a figure it had calculated itself, and the answer listed it as
+"not verified against the query results". See design.md §10 for this residual risk.
 
 ## Project layout
 

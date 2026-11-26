@@ -3,7 +3,8 @@
 The client requires every answer to state the metric definitions it used. The model is
 told not to write them; the footer is built here from metrics.yaml plus the user's
 overrides, for exactly the metrics the analyst reported applying. Figures in the answer
-are checked against this turn's query results and flagged (traced), never blocked.
+are checked against this turn's query results; unverified ones are traced and listed in
+the answer for the user, never silently dropped or blocked.
 """
 
 import logging
@@ -21,6 +22,7 @@ from analytics_agent.semantic.metrics import definitions_footer
 
 logger = logging.getLogger(__name__)
 
+MAX_FLAGGED_SHOWN = 8
 MODEL_DEFINITIONS_LINE = re.compile(r"\n*\**definitions used:?\**.*\Z", re.IGNORECASE | re.DOTALL)
 
 
@@ -31,6 +33,10 @@ def finalize_answer(deps: AgentDeps, text: str, state: StateLike, invocation_id:
     if ungrounded:
         logger.warning("answer_ungrounded_figures", extra={"figures": ungrounded})
         deps.tracer.record(invocation_id, "grounding_check", "error", None, ungrounded=ungrounded)
+        body += (
+            "\n\n_Not verified against the query results (calculated by the assistant, "
+            f"please double-check): {', '.join(ungrounded[:MAX_FLAGGED_SHOWN])}._"
+        )
 
     footer = definitions_footer(
         deps.metrics, state.get(METRIC_OVERRIDES) or {}, state.get(DEFINITIONS_USED) or []
