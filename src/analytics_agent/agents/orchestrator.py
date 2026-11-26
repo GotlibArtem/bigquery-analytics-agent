@@ -17,7 +17,7 @@ from analytics_agent.agents.analyst import ANALYST_NAME, build_analyst
 from analytics_agent.agents.answer import finalize_answer
 from analytics_agent.agents.deps import AgentDeps
 from analytics_agent.agents.prompts import orchestrator_instruction
-from analytics_agent.agents.state import DEFINITIONS_USED, root_invocation_id
+from analytics_agent.agents.state import record_definitions, root_invocation_id
 from analytics_agent.agents.tools import build_orchestrator_tools
 
 ORCHESTRATOR_NAME = "orchestrator"
@@ -33,8 +33,7 @@ def build_orchestrator(deps: AgentDeps, model: BaseLlm) -> LlmAgent:
         """Remember which metric definitions the analyst applied in this turn."""
         if tool.name == ANALYST_NAME:
             used = metrics_used(tool_response) or list(args.get("metrics") or [])
-            previous = tool_context.state.get(DEFINITIONS_USED) or []
-            tool_context.state[DEFINITIONS_USED] = [*previous, *used]
+            record_definitions(tool_context.state, tool_context.function_call_id, used)
         return None
 
     def finalize(

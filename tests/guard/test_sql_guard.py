@@ -512,7 +512,7 @@ def test_guard_aggregated_customer_data_is_allowed(sql: str, manager_scope: Acce
 def test_guard_customer_key_leak_variants_are_rejected(
     sql: str, manager_scope: AccessScope
 ) -> None:
-    with pytest.raises(CustomerLevelDataError):
+    with pytest.raises((CustomerLevelDataError, UnsupportedSqlError)):
         guard(sql, manager_scope)
 
 
@@ -543,4 +543,79 @@ def test_guard_unaggregated_rows_about_people_are_rejected(
     ids=["approx-distinct", "aggregated-join", "count-star"],
 )
 def test_guard_aggregates_over_people_are_allowed(sql: str, manager_scope: AccessScope) -> None:
+    assert guard(sql, manager_scope).sql
+
+
+# --- Whole rows, containers and per-customer groupings (final review, 2026-11-26) ---
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT c FROM customers AS c",
+        "SELECT TO_JSON_STRING(oi) AS j FROM order_items AS oi",
+        "SELECT FORMAT('%t', c) AS t FROM customers c",
+        "SELECT s.f FROM (SELECT STRUCT(customer_key AS f) AS s FROM customers)",
+        "SELECT k FROM (SELECT ARRAY_AGG(customer_key) AS arr FROM customers) t, "
+        "UNNEST(t.arr) AS k",
+        "SELECT ARRAY_AGG(STRUCT(age, state, gender)) AS people FROM customers",
+        "SELECT STRING_AGG(CAST(age AS STRING), ',') AS ages FROM customers",
+    ],
+    ids=["whole-row", "to-json", "format-row", "struct", "unnest", "array-of-struct", "string-agg"],
+)
+def test_guard_row_values_and_containers_are_rejected(sql: str, manager_scope: AccessScope) -> None:
+    with pytest.raises((CustomerLevelDataError, UnsupportedSqlError)):
+        guard(sql, manager_scope)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT a, st FROM (SELECT MAX(age) AS a, MAX(state) AS st FROM customers "
+        "GROUP BY customer_key)",
+        "SELECT MAX(c.age) AS a, MAX(c.state) AS st FROM order_items oi "
+        "JOIN customers c USING (customer_key) GROUP BY oi.order_id",
+        "SELECT a FROM (SELECT customer_key AS k, MAX(age) AS a FROM customers GROUP BY 1)",
+        "WITH per AS (SELECT customer_key, ANY_VALUE(gender) AS g, SUM(1) AS n FROM customers "
+        "GROUP BY customer_key) SELECT g, n FROM per",
+        "SELECT (SELECT age FROM customers LIMIT 1) AS a",
+        "SELECT x FROM (SELECT age AS x FROM customers) ORDER BY x LIMIT 1 OFFSET 7",
+        "SELECT FIRST_VALUE(age) OVER (ORDER BY signup_month) AS a FROM customers",
+        "SELECT c.gender, oi.sale_price FROM order_items oi JOIN customers c "
+        "USING (customer_key) WHERE oi.order_id = 42",
+    ],
+    ids=[
+        "inner-group-by-key",
+        "group-by-order",
+        "group-by-ordinal",
+        "cte-per-customer",
+        "scalar-subquery",
+        "aliased-through-subquery",
+        "window-value",
+        "one-order",
+    ],
+)
+def test_guard_per_customer_groupings_do_not_anonymize(
+    sql: str, manager_scope: AccessScope
+) -> None:
+    with pytest.raises(CustomerLevelDataError):
+        guard(sql, manager_scope)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT state, AVG(age) AS avg_age FROM customers GROUP BY state",
+        "WITH per AS (SELECT customer_key, COUNT(*) AS n FROM orders GROUP BY customer_key) "
+        "SELECT AVG(n) AS avg_orders_per_customer FROM per",
+        "WITH per AS (SELECT customer_key, MAX(state) AS st FROM customers GROUP BY customer_key) "
+        "SELECT st, COUNT(*) AS customers FROM per GROUP BY st",
+        "SELECT order_id, SUM(sale_price) AS total FROM order_items GROUP BY order_id "
+        "ORDER BY total DESC LIMIT 10",
+        "SELECT status, COUNT(DISTINCT order_id) AS orders FROM orders GROUP BY status "
+        "ORDER BY orders DESC",
+    ],
+    ids=["avg-by-state", "avg-per-customer", "regrouped", "order-totals", "alias-named-like-table"],
+)
+def test_guard_legitimate_aggregations_still_pass(sql: str, manager_scope: AccessScope) -> None:
     assert guard(sql, manager_scope).sql

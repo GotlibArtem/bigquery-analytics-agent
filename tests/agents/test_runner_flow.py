@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from google.adk.agents.run_config import RunConfig
+from google.adk.agents.run_config import RunConfig, ToolThreadPoolConfig
 from google.adk.models import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
@@ -22,7 +22,7 @@ from pydantic import Field
 from analytics_agent.agents.app import APP_NAME, AgentRuntime, build_app
 from analytics_agent.agents.chat import ChatSession
 from analytics_agent.agents.deps import AgentDeps
-from analytics_agent.agents.state import METRIC_OVERRIDES, ToolEnv
+from analytics_agent.agents.state import METRIC_OVERRIDES, ToolEnv, all_queries
 from analytics_agent.agents.tools import find_reports_core, run_query_core, save_report_core
 from analytics_agent.observability.tracing import load_spans
 from tests.agents.conftest import LEVIS_SQL, make_deps
@@ -40,7 +40,7 @@ class ScriptedLlm(BaseLlm):
     """Replays scripted responses per agent and records the instructions it was given."""
 
     model: str = "scripted"
-    scripts: dict[str, list[Any]] = Field(default_factory=dict)
+    scripts: dict[str, Any] = Field(default_factory=dict)  # per agent: steps or a callable
     instructions: dict[str, list[str]] = Field(default_factory=dict)
 
     async def generate_content_async(
@@ -49,14 +49,21 @@ class ScriptedLlm(BaseLlm):
         system = str(llm_request.config.system_instruction or "")
         agent = "data_analyst" if ANALYST_MARKER in system else "orchestrator"
         self.instructions.setdefault(agent, []).append(system)
-        step = self.scripts[agent].pop(0)
-        part = types.Part(text=step) if isinstance(step, str) else step
-        yield LlmResponse(content=types.Content(role="model", parts=[part]))
+        script = self.scripts[agent]
+        step = script(llm_request) if callable(script) else script.pop(0)
+        if isinstance(step, str):
+            step = types.Part(text=step)
+        parts = step if isinstance(step, list) else [step]
+        yield LlmResponse(content=types.Content(role="model", parts=parts))
 
 
 def runtime_for(deps: AgentDeps, llm: ScriptedLlm) -> AgentRuntime:
     runner = Runner(app=build_app(deps, model=llm), session_service=InMemorySessionService())
-    return AgentRuntime(deps=deps, runner=runner, run_config=RunConfig(max_llm_calls=50))
+    # The production RunConfig shape: tools run on a thread pool.
+    run_config = RunConfig(
+        max_llm_calls=50, tool_thread_pool_config=ToolThreadPoolConfig(max_workers=4)
+    )
+    return AgentRuntime(deps=deps, runner=runner, run_config=run_config)
 
 
 def spans(deps: AgentDeps, name: str) -> list[dict[str, Any]]:
@@ -124,6 +131,30 @@ async def test_delete_never_runs_without_the_confirmation_reply(deps: AgentDeps)
     assert saved_titles(deps) == ["Levi's revenue"]
 
 
+async def test_duplicate_delete_calls_are_all_answered_and_delete_once(deps: AgentDeps) -> None:
+    save_levis_report(deps)
+    llm = ScriptedLlm(
+        scripts={
+            "orchestrator": [
+                [call("delete_reports", entity="Levi's"), call("delete_reports", all_reports=True)],
+                "Please approve.",
+                "Done.",
+            ]
+        }
+    )
+    chat = ChatSession(runtime_for(deps, llm), USER)
+
+    first = await chat.send("Delete my Levi's reports")
+    assert len(first.confirmations) == 2
+
+    final = await chat.answer_all([(request, True) for request in first.confirmations])
+
+    assert final.confirmations == []
+    assert saved_titles(deps) == []
+    deleted = [e for e in deps.reports.audit_entries(USER) if e["action"] == "reports_deleted"]
+    assert len(deleted) == 1  # the second plan no longer matches and deletes nothing
+
+
 # --- Analysis: typed hand-off, code-built footer, nested tracing ---------------------
 
 
@@ -183,6 +214,47 @@ async def test_invented_figure_is_flagged_in_trace(deps: AgentDeps) -> None:
 
     [check] = spans(deps, "grounding_check")
     assert check["attributes"]["ungrounded"] == ["$9,999.99"]
+
+
+CK_SQL = "SELECT SUM(sale_price) AS revenue FROM products WHERE brand = 'Calvin Klein'"
+
+
+def auto_analyst(llm_request: LlmRequest) -> types.Part:
+    """A stateless analyst script, safe when two analyst runs interleave."""
+    parts = [part for content in llm_request.contents for part in content.parts or []]
+    about_ck = "Calvin" in " ".join(part.text or "" for part in parts)
+    if any(part.function_response for part in parts):
+        metric = "orders" if about_ck else "revenue"
+        return call("set_model_response", status="ok", finding="done", metrics_used=[metric])
+    return call("run_query", sql=CK_SQL if about_ck else LEVIS_SQL, purpose="revenue")
+
+
+async def test_parallel_analyst_calls_keep_every_query_and_definition(deps: AgentDeps) -> None:
+    llm = ScriptedLlm(
+        scripts={
+            "orchestrator": [
+                [
+                    call("data_analyst", question="Levi's revenue", metrics=["revenue"]),
+                    call("data_analyst", question="Calvin Klein revenue", metrics=["orders"]),
+                ],
+                "Both brands made $6,212.85.",
+            ],
+            "data_analyst": auto_analyst,
+        }
+    )
+    runtime = runtime_for(deps, llm)
+    chat = ChatSession(runtime, USER)
+
+    outcome = await chat.send("Compare the two brands")
+
+    session = await runtime.runner.session_service.get_session(
+        app_name=APP_NAME, user_id=USER, session_id=chat.session_id
+    )
+    assert session is not None
+    assert sorted(q["sql"] for q in all_queries(session.state)) == sorted([LEVIS_SQL, CK_SQL])
+    assert "**revenue**" in outcome.text
+    assert "**orders**" in outcome.text
+    assert spans(deps, "grounding_check") == []
 
 
 # --- Budgets and persistence ----------------------------------------------------------

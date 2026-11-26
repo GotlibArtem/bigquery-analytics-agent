@@ -20,7 +20,7 @@ used" line never depend on the model following its prompt.
 |---|---|---|
 | Analysis | Orchestrator plans and talks to the user; a Data Analyst sub-agent writes and runs SQL and returns a typed result | [agents/](src/analytics_agent/agents/) |
 | Brand scope | Each user sees only their brands. Every query is rewritten into brand-filtered CTEs; customers and orders are reachable only through in-scope purchases | [guard/scope_rewrite.py](src/analytics_agent/guard/scope_rewrite.py) |
-| PII | Names, emails, addresses, city and coordinates never leave BigQuery; customer ids are salted hashes; results cannot list individual customers | [guard/sql_guard.py](src/analytics_agent/guard/sql_guard.py) |
+| PII | Names, emails, addresses, city and coordinates never leave BigQuery; customer ids are salted hashes; the guard refuses per-customer results | [guard/sql_guard.py](src/analytics_agent/guard/sql_guard.py) |
 | SQL safety | One read-only `SELECT`, only the four logical tables, built-in functions only, row and byte limits, dry-run before execution | [guard/](src/analytics_agent/guard/), [data/bq_client.py](src/analytics_agent/data/bq_client.py) |
 | Delete oversight | Deleting reports pauses for a human Yes/No (ADK tool confirmation). The approval prompt lists the exact reports from the database. Soft delete with `/undo` | [reports/services.py](src/analytics_agent/reports/services.py), [agents/tools.py](src/analytics_agent/agents/tools.py) |
 | Resilience | Bounded SQL self-correction, per-turn budgets on LLM and tool calls, retries with backoff, model fallback, circuit breaker, clear messages when a provider is down | [resilience/](src/analytics_agent/resilience/), [agents/plugins.py](src/analytics_agent/agents/plugins.py) |
@@ -189,7 +189,7 @@ Model names are configurable: `AGENT_MODEL`, `AGENT_FALLBACK_MODELS`.
 ## Tests and evals
 
 ```bash
-uv run pytest                    # 258 unit and runner-level tests, no network, no quota
+uv run pytest                    # 286 unit and runner-level tests, no network, no quota
 uv run pytest -m integration     # 16 tests against real BigQuery (needs ADC)
 uv run analytics-agent eval      # 12 behavioural scenarios against the real model
 uv run ruff check . && uv run mypy src
@@ -212,11 +212,13 @@ Latest scorecards, with full transcripts, are in [evals/results/](evals/results/
 | Model | Suite | Runs per scenario | Scenarios passing every run | Checks |
 |---|---|---|---|---|
 | `gemini-3.5-flash-lite` | 11 scenarios (before the report scenario was added) | 2 | 11/11 | 166/166 |
-| `claude-haiku-5-5` (development) | 12 scenarios | 3 | 10/12 | 273/276 |
+| `claude-haiku-5-5` (development) | 12 scenarios | 2 | 10/12 | 181/184 |
 
-The three failed checks on the 12-scenario suite are all the grounding check doing its
-job: the model stated a figure it had calculated itself, and the answer listed it as
-"not verified against the query results". See design.md §10 for this residual risk.
+The Gemini scorecard predates the report scenario and the last round of fixes; a fresh
+12-scenario Gemini run needs the next day's free quota (`uv run analytics-agent eval
+--runs 2` reproduces it). The failed checks in the Claude run are a report missing its
+"Executive summary" heading once, and two figures the grounding check listed as
+unverified. Transcripts of every scenario are in the scorecard files.
 
 ## Project layout
 
@@ -248,7 +250,7 @@ CLI is a thin client, the role a Slack or web adapter plays behind the gateway.
 | Runtime | Local ADK Runner, CLI | Vertex AI Agent Engine behind a Cloud Run gateway |
 | Identity | `--user` + `config/users.yaml` | IdP / IAP, groups → brands in Firestore |
 | Data access | SQL guard rewrite + dry-run backstop | Plus authorized views and row access policies, so the guard is not the only layer |
-| Small groups | No per-customer rows (guard) | Plus BigQuery aggregation threshold policy (k customers per group) |
+| Small groups | Per-customer results refused by the guard; group sizes not checked | Plus BigQuery aggregation threshold policy (k customers per group) |
 | Gemini | AI Studio key, or Vertex AI by config | Vertex AI with IAM |
 | Sessions, reports | SQLite | Agent Engine Sessions, Firestore |
 | Tracing | JSONL + `/trace`, `/metrics` | OpenTelemetry → Cloud Trace, ADK BigQuery Agent Analytics |

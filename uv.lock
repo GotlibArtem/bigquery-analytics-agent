@@ -53,7 +53,7 @@ dev = [
 requires-dist = [
     { name = "anthropic", marker = "extra == 'claude'", specifier = ">=0.78" },
     { name = "db-dtypes", specifier = ">=1.3" },
-    { name = "google-adk", specifier = ">=2.15" },
+    { name = "google-adk", specifier = ">=2.15,<2.16" },
     { name = "google-cloud-bigquery", specifier = ">=3.25" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "pandas", specifier = ">=2.2" },

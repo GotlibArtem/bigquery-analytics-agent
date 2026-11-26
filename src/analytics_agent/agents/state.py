@@ -4,11 +4,13 @@ State scopes (ADK prefixes):
   (none)  session: survives the conversation, e.g. executed queries for save_report
   user:   all sessions of the user: metric overrides (the client wants them to stick)
   temp:   one invocation only: definitions used in the current turn
+Lists that several tool calls append to are stored as one key per call (see below).
 Identity is never stored in model-writable state: it is the invocation's user_id.
 """
 
 import datetime as dt
 import math
+import uuid
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -18,13 +20,13 @@ from google.adk.tools.tool_context import ToolContext
 from analytics_agent.access.scope import AccessScope
 from analytics_agent.agents.deps import AgentDeps
 
-QUERIES = "queries"
-QUERY_SEQ = "query_seq"
-REPORTED_UPTO = "queries_reported_upto"
+# One state key per query / per analyst call. Parallel tool calls each write their own
+# state delta, and ADK merges deltas key by key, so a shared list would lose entries.
+QUERY_PREFIX = "query:"
+REPORTED_AT = "queries_reported_at"
 METRIC_OVERRIDES = "user:metric_overrides"
-DEFINITIONS_USED = "temp:definitions_used"
+DEFINITIONS_PREFIX = "temp:definitions_used:"
 
-MAX_QUERIES_KEPT = 30
 MAX_NUMBERS_PER_COLUMN = 200
 
 
@@ -53,12 +55,13 @@ class ToolEnv:
 
     @classmethod
     def from_tool_context(cls, deps: AgentDeps, tool_context: ToolContext) -> "ToolEnv":
-        ctx = tool_context._invocation_context  # ADK keeps the invocation private
         return cls(
             deps=deps,
             user_id=tool_context.user_id,
-            session_id=ctx.session.id,
-            invocation_id=root_invocation_id(ctx),
+            session_id=tool_context.session.id,
+            # ADK keeps the invocation context private; it is the only way to learn
+            # which user turn a nested AgentTool run belongs to.
+            invocation_id=root_invocation_id(tool_context._invocation_context),
             state=tool_context.state,
             call_id=tool_context.function_call_id,
         )
@@ -72,27 +75,29 @@ class ToolEnv:
         return dict(self.state.get(METRIC_OVERRIDES) or {})
 
 
+def state_items(state: StateLike) -> dict[str, Any]:
+    """All visible state as a dict (ADK State exposes to_dict(); tests pass a dict)."""
+    to_dict = getattr(state, "to_dict", None)
+    return dict(to_dict()) if callable(to_dict) else dict(state)  # type: ignore[call-overload]
+
+
 def record_query(
     state: StateLike,
     invocation_id: str,
+    call_id: str | None,
     sql: str,
     purpose: str,
     columns: tuple[str, ...],
     rows: tuple[dict[str, Any], ...],
 ) -> None:
-    """Append to state with a new list (in-place edits would not reach the parent session)."""
-    seq = int(state.get(QUERY_SEQ) or 0) + 1
-    entry = {
-        "seq": seq,
+    state[f"{QUERY_PREFIX}{call_id or uuid.uuid4().hex}"] = {
         "invocation_id": invocation_id,
         "sql": sql,
         "purpose": purpose,
         "row_count": len(rows),
         "numbers": numeric_columns(columns, rows),
-        "at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        "at": dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
     }
-    state[QUERY_SEQ] = seq
-    state[QUERIES] = [*(state.get(QUERIES) or []), entry][-MAX_QUERIES_KEPT:]
 
 
 def numeric_columns(
@@ -112,10 +117,33 @@ def numeric_columns(
     return result
 
 
+def all_queries(state: StateLike) -> list[dict[str, Any]]:
+    """Queries run in this session, oldest first."""
+    entries = [
+        value
+        for key, value in state_items(state).items()
+        if key.startswith(QUERY_PREFIX) and isinstance(value, dict)
+    ]
+    return sorted(entries, key=lambda entry: entry["at"])
+
+
 def queries_since_report(state: StateLike) -> list[dict[str, Any]]:
-    upto = int(state.get(REPORTED_UPTO) or 0)
-    return [q for q in state.get(QUERIES) or [] if q["seq"] > upto]
+    reported_at = state.get(REPORTED_AT) or ""
+    return [query for query in all_queries(state) if query["at"] > reported_at]
 
 
 def turn_queries(state: StateLike, invocation_id: str) -> list[dict[str, Any]]:
-    return [q for q in state.get(QUERIES) or [] if q["invocation_id"] == invocation_id]
+    return [q for q in all_queries(state) if q["invocation_id"] == invocation_id]
+
+
+def record_definitions(state: StateLike, call_id: str | None, metrics: list[str]) -> None:
+    state[f"{DEFINITIONS_PREFIX}{call_id or uuid.uuid4().hex}"] = metrics
+
+
+def definitions_used(state: StateLike) -> list[str]:
+    """Metric names the analyst applied in this turn, across all its calls."""
+    used: list[str] = []
+    for key, value in sorted(state_items(state).items()):
+        if key.startswith(DEFINITIONS_PREFIX) and isinstance(value, list):
+            used.extend(str(metric) for metric in value)
+    return used

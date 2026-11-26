@@ -13,11 +13,11 @@ from analytics_agent.agents.answer import finalize_answer
 from analytics_agent.agents.deps import AgentDeps
 from analytics_agent.agents.orchestrator import metrics_used
 from analytics_agent.agents.state import (
-    DEFINITIONS_USED,
+    DEFINITIONS_PREFIX,
     METRIC_OVERRIDES,
-    QUERIES,
-    REPORTED_UPTO,
+    REPORTED_AT,
     ToolEnv,
+    all_queries,
 )
 from analytics_agent.agents.tools import (
     delete_reports_core,
@@ -63,7 +63,7 @@ def test_run_query_records_query_and_numbers_in_state(deps: AgentDeps) -> None:
 
     run_query_core(env, LEVIS_SQL, "revenue")
 
-    [entry] = env.state[QUERIES]
+    [entry] = all_queries(env.state)
     assert entry["sql"] == LEVIS_SQL
     assert entry["invocation_id"] == "turn-1"
     assert entry["numbers"] == {"revenue": [6212.85]}
@@ -87,7 +87,7 @@ def test_run_query_guard_rejection_is_data_and_never_runs(
     assert result["status"] == "error"
     assert result["code"] == code
     assert deps.bigquery.queries == []  # type: ignore[attr-defined]
-    assert QUERIES not in env.state
+    assert all_queries(env.state) == []
     guard_spans = [s for s in load_spans(deps.tracer.path) if s["name"] == "sql_guard"]
     assert guard_spans[-1]["attributes"]["decision"] == "rejected"
 
@@ -164,7 +164,7 @@ def test_save_report_tags_entities_from_executed_sql(deps: AgentDeps) -> None:
     second = save_report_core(env, "Notes", "No new analysis.")
 
     assert first["tagged_entities"] == ["brand: Levi's"]
-    assert env.state[REPORTED_UPTO] == 1
+    assert env.state[REPORTED_AT] == all_queries(env.state)[0]["at"]
     assert second["tagged_entities"] == []  # nothing ran since the last report
 
 
@@ -249,7 +249,7 @@ def find_titles(deps: AgentDeps) -> list[str]:
 
 
 def test_finalize_answer_appends_definitions_footer_from_code(deps: AgentDeps) -> None:
-    state = {DEFINITIONS_USED: ["revenue"]}
+    state = {f"{DEFINITIONS_PREFIX}call-1": ["revenue"]}
     text = "Levi's made $6,212.85.\n\nDefinitions used: revenue is all sales."
 
     final = finalize_answer(deps, text, state, "turn-1")
@@ -281,3 +281,30 @@ def test_finalize_answer_flags_ungrounded_figures_in_trace(deps: AgentDeps) -> N
 )
 def test_metrics_used_reads_analysis_result_shapes(response: Any) -> None:
     assert metrics_used(response) == ["revenue"]
+
+
+def test_finalize_answer_keeps_body_that_mentions_definitions_used(deps: AgentDeps) -> None:
+    text = (
+        "## Executive summary\nRevenue grew.\n\nThe definitions used here follow finance "
+        "policy.\n\n## Action items\n1. Audit returns."
+    )
+
+    final = finalize_answer(deps, text, {}, "turn-1")
+
+    assert final == text
+
+
+def test_finalize_answer_strips_model_footer_with_bullets(deps: AgentDeps) -> None:
+    text = "Revenue grew.\n\n**Definitions used:**\n- revenue: whatever\n- time: UTC"
+
+    assert finalize_answer(deps, text, {}, "turn-1") == "Revenue grew."
+
+
+def test_finalize_answer_states_all_definitions_if_analyst_named_none(deps: AgentDeps) -> None:
+    env = env_for(deps)
+    run_query_core(env, LEVIS_SQL, "revenue")
+
+    final = finalize_answer(deps, "Levi's made $6,212.85.", env.state, "turn-1")
+
+    assert "Definitions used: **revenue**" in final
+    assert "**churned customer**" in final

@@ -21,10 +21,10 @@ def test_invented_figure_is_flagged() -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["In Q3 2026 revenue grew", "Calvin Klein had 70.4% of sales", "the top 5 customers"],
-    ids=["year", "percentage", "small-integer"],
+    ["In Q3 2026 revenue grew", "the top 5 customers", "version 2.x of 12 items"],
+    ids=["year", "small-integer", "plain-count"],
 )
-def test_years_percentages_and_small_counts_are_not_checked(text: str) -> None:
+def test_years_and_small_counts_are_not_checked(text: str) -> None:
     assert extract_figures(text) == []
 
 
@@ -75,3 +75,22 @@ def test_wrong_subset_sum_is_still_flagged_once() -> None:
     flagged = ungrounded_figures("Q3 2025 was $8,841.59. Again: $8,841.59.", queries)
 
     assert flagged == ["$8,841.59"]
+
+
+def test_percentages_are_read_whole_and_checked() -> None:
+    assert [written for written, _, _ in extract_figures("13.95% and 121.86 % and 42%")] == [
+        "13.95%",
+        "121.86 %",
+        "42%",
+    ]
+    queries = [{"numbers": {"revenue": [100.0, 150.0]}}]
+
+    assert ungrounded_figures("Revenue grew 50.0% (a 40% share before).", queries) == []
+    assert ungrounded_figures("Revenue grew 87.3%.", queries) == ["87.3%"]
+
+
+def test_growth_ratio_above_one_shown_as_percentage_is_grounded() -> None:
+    queries = [{"numbers": {"growth": [1.2186]}}]
+
+    assert ungrounded_figures("Revenue grew 121.9%.", queries) == []
+    assert ungrounded_figures("Revenue grew by 121.9 units.", queries) == ["121.9"]

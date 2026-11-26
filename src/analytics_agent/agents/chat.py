@@ -63,17 +63,26 @@ class ChatSession:
         return await self.run(types.Content(role="user", parts=[types.Part(text=text)]))
 
     async def answer(self, request: ConfirmationRequest, confirmed: bool) -> TurnOutcome:
-        reply = types.FunctionResponse(
-            id=request.call_id,
-            name=REQUEST_CONFIRMATION,
-            response={"confirmed": confirmed, "payload": request.payload},
-        )
-        logger.info(
-            "confirmation_answered", extra={"tool": request.tool_name, "confirmed": confirmed}
-        )
-        return await self.run(
-            types.Content(role="user", parts=[types.Part(function_response=reply)])
-        )
+        return await self.answer_all([(request, confirmed)])
+
+    async def answer_all(self, decisions: list[tuple[ConfirmationRequest, bool]]) -> TurnOutcome:
+        """Reply to every pending confirmation of a turn in one message.
+
+        A model can issue several confirmable calls in one step; leaving one unanswered
+        would strand its plan and its function call.
+        """
+        parts = []
+        for request, confirmed in decisions:
+            logger.info(
+                "confirmation_answered", extra={"tool": request.tool_name, "confirmed": confirmed}
+            )
+            reply = types.FunctionResponse(
+                id=request.call_id,
+                name=REQUEST_CONFIRMATION,
+                response={"confirmed": confirmed, "payload": request.payload},
+            )
+            parts.append(types.Part(function_response=reply))
+        return await self.run(types.Content(role="user", parts=parts))
 
     async def run(self, message: types.Content) -> TurnOutcome:
         if not self.started:

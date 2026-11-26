@@ -1,6 +1,6 @@
 # Default business metric definitions (client: no company-wide definitions exist).
 # The agent states the definitions it used in every answer; users can override
-# them for the session ("count returned items as revenue too").
+# them ("count returned items as revenue too"); an override is stored per user.
 # Time: calendar quarters, UTC.
 
 metrics:

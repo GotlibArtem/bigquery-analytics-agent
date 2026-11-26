@@ -51,6 +51,16 @@ WRITE_NODES: tuple[type[exp.Expr], ...] = (
 FORBIDDEN_FUNCTIONS: tuple[type[exp.Expr], ...] = (exp.SessionUser, exp.CurrentUser)
 FORBIDDEN_FUNCTION_PREFIXES = ("AI", "ML")
 KEY_COUNTERS: tuple[type[exp.Expr], ...] = (exp.Count, exp.ApproxDistinct)
+PER_PERSON_GROUP_KEYS = frozenset({"order_id"})  # an order belongs to one customer
+PERSON_TABLES = frozenset({"customers", "orders", "order_items"})
+CONTAINER_NODES: tuple[type[exp.Expr], ...] = (
+    exp.Struct,
+    exp.Array,
+    exp.ArrayAgg,
+    exp.GroupConcat,
+    exp.JSONFormat,
+    exp.Unnest,
+)
 PERSON_ATTRIBUTES = ("age", "gender", "state", "country", "traffic_source", "signup_month")
 CUSTOMER_LEVEL_HINT = (
     "Results may not list individual customers (re-identification risk). Aggregate them, "
@@ -96,7 +106,8 @@ class GuardSql(BaseService[GuardedQuery]):
         self.check_columns(tree)
         self.check_no_star(tree)
         self.check_brand_scope(tree)
-        self.check_customer_level(tree)
+        self.check_row_values(tree, agent_ctes)
+        self.check_customer_level(tree, agent_ctes)
         self.apply_row_limit(tree)
         self.graft_scoped_ctes(tree)
 
@@ -236,33 +247,59 @@ class GuardSql(BaseService[GuardedQuery]):
                 f"Available brands: {', '.join(sorted(self.scope.brands))}."
             )
 
-    def check_customer_level(self, tree: exp.Expr) -> None:
+    def check_row_values(self, tree: exp.Expr, agent_ctes: AgentCtes) -> None:
+        """No whole rows or containers in a query.
+
+        `SELECT c FROM customers c`, TO_JSON_STRING(row), STRUCT, ARRAY_AGG, STRING_AGG and
+        UNNEST can all carry columns past name-based checks, and an analytics answer
+        needs none of them.
+        """
+        if tree.find(*CONTAINER_NODES):
+            raise UnsupportedSqlError(
+                "Arrays, structs, STRING_AGG and row serialization are not allowed. "
+                "Return plain scalar columns and aggregates."
+            )
+        row_names = {t.alias_or_name.lower() for t in tree.find_all(exp.Table)}
+        row_names |= {q.alias.lower() for q in tree.find_all(exp.Subquery) if q.alias}
+        row_names |= set(agent_ctes.names)
+        output_names = {
+            projection.alias.lower()
+            for select in tree.find_all(exp.Select)
+            for projection in select.expressions
+            if projection.alias
+        }
+        for column in tree.find_all(exp.Column):
+            name = column.name.lower()
+            if not column.table and name in row_names and name not in output_names:
+                raise CustomerLevelDataError(
+                    f"'{column.name}' refers to a whole table row. Select individual columns."
+                )
+
+    def check_customer_level(self, tree: exp.Expr, agent_ctes: AgentCtes) -> None:
         """The result may not identify or describe individual customers.
 
-        Lineage is followed through CTEs and subqueries by output name (conservatively:
-        a name derived from customer data anywhere counts everywhere):
-        - customer key: anything computed from customer_key, except COUNT / COUNT(DISTINCT)
-          / APPROX_COUNT_DISTINCT, may not be returned or grouped on in the outer SELECT
-          (this also blocks ARRAY_AGG, STRING_AGG, MIN/MAX, ANY_VALUE and aliases);
-        - person attributes (age, gender, state, ...) from a non-aggregated level must be
-          aggregated in the outer SELECT: no one-row-per-person results.
+        - Customer key: anything computed from customer_key (followed through CTEs and
+          subqueries by output name), except COUNT / COUNT(DISTINCT) /
+          APPROX_COUNT_DISTINCT, may not be returned or grouped on in the outer SELECT.
+        - Person attributes (age, gender, state, ...): a SELECT is person-level if its
+          rows still correspond to single customers, i.e. it reads customer data and
+          does not collapse it. Grouping by customer_key or order_id does not collapse:
+          MAX(age) per customer is that customer's age. A person-level outer SELECT may
+          not return person attributes.
         Group sizes are not checked here: production applies BigQuery's aggregation
         threshold policy (k distinct customers per group) at the engine.
         """
-        selects = outer_selects(tree)
-        key_names = derived_names(tree, {"customer_key"}, key_lineage=True)
-        person_names = derived_names(tree, set(PERSON_ATTRIBUTES), key_lineage=False)
-        for select in selects:
-            group = select.args.get("group")
-            grouped_on = {c.name.lower() for c in group.find_all(exp.Column)} if group else set()
-            if grouped_on & key_names:
+        key_names = derived_names(tree, {"customer_key"})
+        levels = PersonLevels(tree, key_names)
+        person_names = levels.person_names()
+        for select in outer_selects(tree):
+            if group_columns(select) & key_names:
                 raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
+            person_level = levels.is_person_level(select)
             for projection in select.expressions:
                 if references(projection, key_names, KEY_COUNTERS):
                     raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
-                if not is_aggregated(select) and references(
-                    projection, person_names, (exp.AggFunc,)
-                ):
+                if person_level and references(projection, person_names, ()):
                     raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
 
     # --- Rewrite -----------------------------------------------------------------------
@@ -326,11 +363,10 @@ def outer_selects(tree: exp.Expr) -> list[exp.Select]:
     raise UnsupportedSqlError("Unsupported query shape. Write a plain SELECT.")
 
 
-def derived_names(tree: exp.Expr, seeds: set[str], key_lineage: bool) -> set[str]:
-    """Output names computed from the seed columns, to a fixpoint across all SELECTs.
+def derived_names(tree: exp.Expr, seeds: set[str]) -> set[str]:
+    """Output names computed from the key columns, to a fixpoint across all SELECTs.
 
-    key_lineage: any expression over the key except a distinct count stays a key.
-    Otherwise (person attributes): only non-aggregated levels pass the attribute on.
+    Any expression over the key, except a distinct count, is still a key.
     """
     names = set(seeds)
     selects = list(tree.find_all(exp.Select))
@@ -338,15 +374,93 @@ def derived_names(tree: exp.Expr, seeds: set[str], key_lineage: bool) -> set[str
     while changed:
         changed = False
         for select in selects:
-            if not key_lineage and is_aggregated(select):
-                continue
-            stop = KEY_COUNTERS if key_lineage else (exp.AggFunc,)
             for projection in select.expressions:
                 name = projection.alias_or_name.lower()
-                if name and name not in names and references(projection, names, stop):
+                if name and name not in names and references(projection, names, KEY_COUNTERS):
                     names.add(name)
                     changed = True
     return names
+
+
+def group_columns(select: exp.Select) -> set[str]:
+    """Column names in GROUP BY, with ordinals (GROUP BY 1) resolved to the projection."""
+    group = select.args.get("group")
+    if not group:
+        return set()
+    names: set[str] = set()
+    for item in group.expressions:
+        if isinstance(item, exp.Literal) and item.is_int:
+            index = int(item.this) - 1
+            if 0 <= index < len(select.expressions):
+                item = select.expressions[index]
+        names |= {column.name.lower() for column in item.find_all(exp.Column)}
+    return names
+
+
+class PersonLevels:
+    """Which SELECTs still have one row per customer (or per order, or finer)."""
+
+    def __init__(self, tree: exp.Expr, key_names: set[str]) -> None:
+        self.tree = tree
+        self.per_person_keys = key_names | PER_PERSON_GROUP_KEYS
+        self.ctes = {cte.alias.lower(): cte.this for cte in tree.find_all(exp.CTE)}
+        self.cache: dict[int, bool] = {}
+
+    def collapses(self, select: exp.Select) -> bool:
+        """Aggregated, and not merely grouped per customer or per order."""
+        return is_aggregated(select) and not (group_columns(select) & self.per_person_keys)
+
+    def is_person_level(self, node: exp.Expr | None) -> bool:
+        if isinstance(node, exp.Subquery):
+            return self.is_person_level(node.this)
+        if isinstance(node, exp.SetOperation):
+            return self.is_person_level(node.this) or self.is_person_level(node.expression)
+        if not isinstance(node, exp.Select):
+            return False
+        if id(node) not in self.cache:
+            self.cache[id(node)] = False  # recursive CTEs: assume not, then compute
+            self.cache[id(node)] = not self.collapses(node) and (
+                any(self.source_is_person_level(source) for source in sources(node))
+                or any(
+                    self.is_person_level(nested)
+                    for projection in node.expressions
+                    for nested in projection.find_all(exp.Select)
+                )
+            )
+        return self.cache[id(node)]
+
+    def source_is_person_level(self, source: exp.Expr) -> bool:
+        if isinstance(source, exp.Table):
+            name = source.name.lower()
+            if name in self.ctes:
+                return self.is_person_level(self.ctes[name])
+            return name in PERSON_TABLES
+        return self.is_person_level(source)
+
+    def person_names(self) -> set[str]:
+        """Person attributes and the output names derived from them at person level."""
+        names = set(PERSON_ATTRIBUTES)
+        selects = [s for s in self.tree.find_all(exp.Select) if self.is_person_level(s)]
+        changed = True
+        while changed:
+            changed = False
+            for select in selects:
+                for projection in select.expressions:
+                    name = projection.alias_or_name.lower()
+                    if name and name not in names and references(projection, names, ()):
+                        names.add(name)
+                        changed = True
+        return names
+
+
+def sources(select: exp.Select) -> list[exp.Expr]:
+    """Tables and subqueries in this SELECT's own FROM and JOINs."""
+    found: list[exp.Expr] = []
+    from_clause = select.args.get("from_") or select.args.get("from")
+    if from_clause is not None:
+        found.append(from_clause.this)
+    found.extend(join.this for join in select.args.get("joins") or [])
+    return found
 
 
 def references(expr: exp.Expr, names: set[str], allowed: tuple[type[exp.Expr], ...]) -> bool:

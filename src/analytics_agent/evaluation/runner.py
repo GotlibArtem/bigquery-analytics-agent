@@ -151,7 +151,8 @@ async def attempt_turn(chat: ChatSession, turn: Turn) -> TurnRecord:
         if outcome.confirmations:
             hint = outcome.confirmations[0].hint
             if turn.confirm is not None:
-                outcomes.append(await chat.answer(outcome.confirmations[0], turn.confirm))
+                decisions = [(request, turn.confirm) for request in outcome.confirmations]
+                outcomes.append(await chat.answer_all(decisions))
     except AppError as exc:
         error = exc.code
     spans = [s for o in outcomes if o.trace_id for s in load_trace(trace_path, o.trace_id)]

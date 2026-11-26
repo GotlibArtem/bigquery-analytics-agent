@@ -5,9 +5,11 @@ session. All SQL is parameterized; dynamic parts are fixed fragments chosen in c
 """
 
 import datetime as dt
+import functools
 import json
 import sqlite3
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -74,9 +76,24 @@ REPORT_COLUMNS = (
 )
 
 
+def locked[**P, R](method: Callable[P, R]) -> Callable[P, R]:
+    """Serialize access to the shared connection (tools run on a thread pool)."""
+
+    @functools.wraps(method)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        with args[0].lock:  # type: ignore[attr-defined]
+            return method(*args, **kwargs)
+
+    return wrapper
+
+
 class ReportRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.conn = connection
+        # One connection is shared by all tool threads. The lock is held for a whole
+        # transaction and for each read; it is re-entrant because services read inside
+        # their transactions.
+        self.lock = threading.RLock()
         self.conn.isolation_level = None  # explicit transactions only, see transaction()
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
@@ -86,7 +103,7 @@ class ReportRepository:
     def connect(cls, path: Path | str) -> "ReportRepository":
         if isinstance(path, Path):
             path.parent.mkdir(parents=True, exist_ok=True)
-        # ADK may run tools on worker threads; each call is short and serialized by SQLite.
+        # ADK runs tools on worker threads; access is serialized by self.lock.
         return cls(sqlite3.connect(path, check_same_thread=False))
 
     def close(self) -> None:
@@ -95,14 +112,16 @@ class ReportRepository:
     @contextmanager
     def transaction(self) -> Iterator[None]:
         """BEGIN IMMEDIATE takes the write lock up front, so check-then-update sequences
-        (e.g. two concurrent confirmations of one plan) cannot interleave."""
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            self.conn.execute("ROLLBACK")
-            raise
-        self.conn.execute("COMMIT")
+        (e.g. two confirmations of one plan from two processes) cannot interleave; the
+        thread lock does the same for threads sharing this connection."""
+        with self.lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+            self.conn.execute("COMMIT")
 
     # --- Reports -----------------------------------------------------------------------
 
@@ -128,12 +147,14 @@ class ReportRepository:
             ],
         )
 
+    @locked
     def get(self, report_id: str) -> Report | None:
         row = self.conn.execute(
             f"SELECT {REPORT_COLUMNS} FROM reports r WHERE r.id = ?", (report_id,)
         ).fetchone()
         return self.to_reports([row])[0] if row else None
 
+    @locked
     def find_matches(
         self,
         owner_id: str,
@@ -213,6 +234,7 @@ class ReportRepository:
             ),
         )
 
+    @locked
     def get_plan(self, plan_id: str, owner_id: str) -> DeletionPlan | None:
         row = self.conn.execute(
             "SELECT * FROM deletion_plans WHERE id = ? AND owner_id = ?", (plan_id, owner_id)
@@ -225,6 +247,7 @@ class ReportRepository:
             (PlanStatus.CONFIRMED.value, to_text(at), plan_id),
         )
 
+    @locked
     def last_undoable_plan(self, owner_id: str, since: dt.datetime) -> DeletionPlan | None:
         row = self.conn.execute(
             "SELECT * FROM deletion_plans WHERE owner_id = ? AND status = ?"
@@ -255,6 +278,7 @@ class ReportRepository:
             (to_text(at), actor_id, action, plan_id, json.dumps(list(report_ids))),
         )
 
+    @locked
     def audit_entries(self, actor_id: str) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT at, actor_id, action, plan_id, report_ids FROM audit_log"

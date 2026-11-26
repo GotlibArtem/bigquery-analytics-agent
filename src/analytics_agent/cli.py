@@ -108,12 +108,13 @@ async def handle_confirmations(chat: ChatSession, outcome: TurnOutcome) -> TurnO
     """The approval prompt shows the list rendered from the database by the tool."""
     while outcome.confirmations:
         # The model's own wording is not shown here: the user approves what the tool
-        # rendered from the database.
-        request = outcome.confirmations[0]
-        ui.confirmation(request.hint or f"Approve {request.tool_name}?")
-        approved = Confirm.ask("Approve?", default=False, console=ui.console)
+        # rendered from the database. Every pending request gets an answer.
+        decisions = []
+        for request in outcome.confirmations:
+            ui.confirmation(request.hint or f"Approve {request.tool_name}?")
+            decisions.append((request, Confirm.ask("Approve?", default=False, console=ui.console)))
         with ui.console.status("Working…"):
-            outcome = await chat.answer(request, approved)
+            outcome = await chat.answer_all(decisions)
     return outcome
 
 

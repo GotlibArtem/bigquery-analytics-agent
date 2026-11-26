@@ -1,4 +1,4 @@
-"""Circuit breaker per dependency (BigQuery, Gemini).
+"""Circuit breaker per dependency (used for BigQuery; Gemini relies on retries and fallback).
 
 After `failure_threshold` consecutive transient failures the breaker opens and calls fail
 fast with a clear message. After `reset_timeout_s` one probe call is let through

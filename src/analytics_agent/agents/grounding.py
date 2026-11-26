@@ -7,8 +7,8 @@ A figure is grounded if it equals, at the displayed precision or within 0.1%:
 Ratios from SQL shown as percentages (0.036 -> 3.6) and truncated decimals are accepted.
 
 Flags, never blocks: the answer is still shown, with the unverified figures listed, so
-the user knows which numbers to double-check. Percentages written with a % sign and
-plain small integers (years, counts like "top 5") are not checked.
+the user knows which numbers to double-check. Percentages are checked against derived
+percentages and ratios; plain small integers (years, counts like "top 5") are not checked.
 """
 
 import re
@@ -17,8 +17,9 @@ from itertools import permutations
 from typing import Any
 
 FIGURE = re.compile(
-    r"(?<![\w.])(?P<cur>\$)?(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{4,})"
-    r"(?P<suf>[KkMm](?![a-zA-Z]))?(?!\s*%)"
+    r"(?<![\w.])(?P<cur>\$)?"
+    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{4,}|\d+(?=\s*%))(?![\d.]\d|\d)"
+    r"(?P<suf>[KkMm](?![a-zA-Z]))?(?P<pct>\s*%)?"
 )
 YEARS = range(1990, 2101)
 RELATIVE_TOLERANCE = 0.001
@@ -32,7 +33,13 @@ def extract_figures(text: str) -> list[tuple[str, float, float]]:
         raw = match.group("num")
         value = float(raw.replace(",", ""))
         has_decimals = "." in raw
-        plain = not (match.group("cur") or "," in raw or has_decimals or match.group("suf"))
+        plain = not (
+            match.group("cur")
+            or "," in raw
+            or has_decimals
+            or match.group("suf")
+            or match.group("pct")
+        )
         if plain and int(value) in YEARS:
             continue
         decimals = len(raw.split(".")[1]) if has_decimals else 0
@@ -71,8 +78,10 @@ def ungrounded_figures(text: str, queries: Iterable[Mapping[str, Any]]) -> list[
     flagged: list[str] = []
     for written, value, tolerance in extract_figures(text):
         grounded = any(abs(value - source) <= tolerance + 1e-9 for source in (*raw, *derived))
+        # Written with a % sign, any returned ratio may be its source (1.219 -> 121.9%).
+        candidates = raw if written.rstrip().endswith("%") else ratios
         grounded = grounded or any(
-            abs(value / 100 - ratio) <= tolerance / 100 + 1e-9 for ratio in ratios
+            abs(value / 100 - ratio) <= tolerance / 100 + 1e-9 for ratio in candidates
         )
         if not grounded and written not in flagged:
             flagged.append(written)

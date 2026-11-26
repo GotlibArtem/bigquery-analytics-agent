@@ -16,7 +16,7 @@ from google.adk.tools.tool_context import ToolContext
 from analytics_agent.agents.deps import AgentDeps
 from analytics_agent.agents.state import (
     METRIC_OVERRIDES,
-    REPORTED_UPTO,
+    REPORTED_AT,
     ToolEnv,
     numeric_columns,
     queries_since_report,
@@ -112,11 +112,8 @@ def run_query_core(env: ToolEnv, sql: str, purpose: str) -> ToolResult:
     try:
         result = env.deps.bigquery.run(
             guarded,
-            labels={
-                "user_id": env.user_id,
-                "session_id": env.session_id,
-                "trace_id": env.invocation_id,
-            },
+            # trace_id links the BigQuery job to the turn (and through it to the session).
+            labels={"user_id": env.user_id, "trace_id": env.invocation_id},
         )
     except AppError as exc:
         tracer.finish(span, "error", code=exc.code)
@@ -129,7 +126,9 @@ def run_query_core(env: ToolEnv, sql: str, purpose: str) -> ToolResult:
         truncated=result.truncated,
     )
 
-    record_query(env.state, env.invocation_id, sql, purpose, result.columns, result.rows)
+    record_query(
+        env.state, env.invocation_id, env.call_id, sql, purpose, result.columns, result.rows
+    )
     shown = result.rows[:MAX_ROWS_TO_MODEL]
     response: ToolResult = {
         "status": "ok",
@@ -213,7 +212,7 @@ def save_report_core(env: ToolEnv, title: str, body: str) -> ToolResult:
     except AppError as exc:
         return error_result(exc)
     if queries:
-        env.state[REPORTED_UPTO] = queries[-1]["seq"]
+        env.state[REPORTED_AT] = queries[-1]["at"]
     return {
         "status": "ok",
         "report_id": report.id,

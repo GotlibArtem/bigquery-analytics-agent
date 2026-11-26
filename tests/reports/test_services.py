@@ -340,3 +340,23 @@ def test_concurrent_confirmations_delete_once(tmp_path: Path) -> None:
     assert [e["action"] for e in first.audit_entries(OWNER)].count("reports_deleted") == 1
     first.close()
     second.close()
+
+
+def test_one_repository_shared_by_threads_saves_every_report(repo: ReportRepository) -> None:
+    errors: list[Exception] = []
+
+    def work(index: int) -> None:
+        try:
+            save(repo, f"Report {index}")
+            active_titles(repo)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert len(active_titles(repo)) == 8

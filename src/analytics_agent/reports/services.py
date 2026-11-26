@@ -163,7 +163,7 @@ class PlanReportDeletion(BaseService[DeletionPreview]):
 
 @dataclass
 class ConfirmReportDeletion(BaseService[DeletionResult]):
-    """Run only after the user confirmed (ADK require_confirmation on the tool)."""
+    """Run only after the user confirmed (ADK tool confirmation in delete_reports)."""
 
     repo: ReportRepository
     owner_id: str

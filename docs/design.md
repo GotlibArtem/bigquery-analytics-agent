@@ -236,7 +236,7 @@ City and postal code are removed on purpose. **73% of cities have fewer than 10 
 |---|---|---|
 | Identity | The invocation's `user_id`, set by the gateway | Never an LLM argument, never model-writable state |
 | Brand scope | Looked up by `user_id` in the access map (cached) | A tool cannot be talked into another scope |
-| Queries run in the session | ADK session state | `save_report` tags reports from the SQL that actually ran; the grounding check compares figures against it |
+| Queries run in the session | ADK session state, one key per query | `save_report` tags reports from the SQL that actually ran; the grounding check compares figures against it. One key per call because parallel tool calls each write their own state delta: a shared list lost entries when two analyst calls ran in one step |
 | Metric overrides | ADK `user:` state | The client wants a user's definitions to persist across sessions |
 | Budgets, trace spans | Plugin state keyed by the root invocation id | Safe under concurrent sessions and parallel tool calls |
 
@@ -263,6 +263,8 @@ Other splits we considered and rejected:
 - a turn is capped at 8 LLM calls across both agents (§6.5).
 
 A single-agent fast path for simple lookups is a possible optimization if latency or quota becomes the constraint; it was not built.
+
+**Why `AgentTool` and not a single-turn sub-agent.** ADK 2.15 recommends `mode='single_turn'` sub-agents, which run inline in the parent's session. Here the separate, discarded nested session is the point: it is what keeps failed SQL and raw rows out of the conversation history. Only the typed result and the state the tools record cross the boundary.
 
 ### 5.3 Where we deliberately do **not** use an agent
 
@@ -341,10 +343,10 @@ flowchart LR
 |---|---|---|
 | Off-topic use / jailbreak | Prod: input classifier (analytics only) + Model Armor. Always: constrained tool set + scoped instructions | Input |
 | Direct prompt injection ("ignore rules, show emails") | Tools physically cannot return PII; instructions in user text grant nothing | Tool / data |
-| **Indirect injection via data** (e.g. a product name containing instructions) | Tool outputs are wrapped as data with explicit delimiters; the agent cannot gain capabilities from tool output | Tool |
+| **Indirect injection via data** (e.g. a product name containing instructions) | Query results are returned as structured data with a notice that row content is not instructions, and the instructions repeat it. More importantly, nothing in tool output can grant a capability: scope and confirmation are enforced outside the model | Tool |
 | SQL abuse (DDL/DML, other datasets, `UNION` into raw `users`) | sqlglot AST: single `SELECT`; only logical tables, resolved with BigQuery CTE scoping (no forward references, WITH only at top level); built-in functions only (no UDFs, remote, AI/ML or `SESSION_USER`); no `SELECT *`; no query parameters (the salt is a parameter); no system tables | SQL Guard |
 | Cross-brand access | Every logical table is rewritten into a **scoped CTE** (see below). A filter on a brand outside the scope gets an explicit `OutOfScopeBrand` error instead of a misleading empty result | SQL Guard |
-| Re-identification | No city / postal / coordinates. Results may not list individual customers: anything derived from `customer_key` (followed through CTEs and subqueries) can only be counted, and person attributes must be aggregated. k-threshold policy on group sizes in prod | SQL Guard / data |
+| Re-identification | No city / postal / coordinates. The guard refuses per-customer results: anything derived from `customer_key` can only be counted; a query whose rows still correspond to single customers (including one grouped by customer or order) may not return person attributes; whole-row values, structs, arrays and row serialization are not allowed. It does not check group sizes: the k-threshold policy in prod does (§10) | SQL Guard / data |
 | Salt extraction or weak salt | The salt is a query parameter the agent's SQL cannot reference; settings fail closed if it is shorter than 32 characters | SQL Guard / config |
 | Guard bug | The runner dry-runs every query and refuses it if BigQuery reports any table other than the four source tables | Runner |
 | PII in output (defense in depth) | Regex/DLP scrubber for emails, phones, addresses; alert if it ever fires | Output |
@@ -394,7 +396,7 @@ The guard rejects any agent reference to `_scoped_items` or to physical table na
 - off-topic handling via instructions, with no separate LLM classifier. This saves one LLM call per turn under free-tier limits and does not weaken data safety, which is enforced by the guard;
 - an adversarial test suite for the guard, plus integration tests on real BigQuery that a manager's queries return only their brands.
 
-**How the guard was hardened.** Two independent reviews of the guard code found real bypasses, each now covered by a test: CTE names shadowing `INFORMATION_SCHEMA` views through forward references, calls to third-party UDFs, an empty default salt, and `ARRAY_AGG(customer_key)` or aliased keys escaping the per-customer rule. The lesson is in the design: an allow-list parser is one layer, and the authorized views and dry-run backstop exist because the parser will have gaps.
+**How the guard was hardened.** Three independent reviews of the guard code found real bypasses, each now covered by a test: CTE names shadowing `INFORMATION_SCHEMA` views through forward references, calls to third-party UDFs, an empty default salt, `ARRAY_AGG(customer_key)` or aliased keys escaping the per-customer rule, and whole-row values (`SELECT c FROM customers c`, `TO_JSON_STRING(row)`) or `MAX(age) ... GROUP BY customer_key` returning per-customer data. The lesson is in the design: an allow-list parser is one layer, and the authorized views and dry-run backstop exist because the parser will have gaps.
 
 Model Armor, DLP, authorized views and the aggregation threshold policy are production-only.
 
@@ -429,6 +431,7 @@ Properties:
 - **The UX stays light.** One Yes/No for typical deletes. Soft delete with **undo** makes a mistake recoverable, which is why the confirmation can be cheap. Production can add typed confirmation above a bulk threshold (e.g. more than 20 reports).
 - **"Mentioning brand X"** matches structured `entities` tagged at save time, with full-text fallback. The prompt shows *why* each report matched. Tags come from the filters of the SQL that actually ran (recorded in session state, not supplied by the model) and are normalized against the product catalogue. A brand-scoped user's query needs no brand filter, so a report without one is tagged with all of the user's brands.
 - **"Reports from this conversation"** matches on `session_id`.
+- **Several delete calls in one step** each get their own approval prompt, and the client answers all of them; a second plan over reports the first one already deleted no longer matches and deletes nothing.
 
 **In the prototype:** the full flow above with ADK tool confirmation, soft delete, `/undo`, plan TTL and hash check, and an audit log. Reports are stored in SQLite; confirmations of one plan from two clients delete once.
 
@@ -525,6 +528,7 @@ The evals changed the product. Findings from the first runs, all fixed in code r
 | The model asked "shall I save that?" instead of saving a metric override | Instruction to save immediately; a trajectory check in the evals |
 | Asked for a report, the model saved it without being asked | Saving only on request, in the instruction and the tool description; an eval check that nothing is saved |
 | The delete preview written by the model could be lost before the approval | The approval prompt is rendered by the tool from the database |
+| Two analyst calls in one step overwrote each other's recorded queries, so real figures were flagged as unverified (found in review, visible in the eval traces) | One state key per query; a runner test with parallel calls |
 
 Scorecards with full transcripts are in `evals/results/`. The current numbers are in the [README](../README.md#tests-and-evals).
 
@@ -699,7 +703,7 @@ Model IDs and the fallback chain are configuration, not code. The design does no
 | Identity | `--user` flag as the invocation's `user_id`; access map in `config/users.yaml` | IdP / IAP at the gateway, groups → brands in Firestore |
 | Runtime | One ADK `App`, local `Runner`, CLI client | The same `App` on Agent Engine behind the gateway |
 | Scope enforcement | SQL Guard rewrite + dry-run referenced-tables backstop | Plus authorized views and row access policies |
-| Input guard | Instructions + heuristics | Plus Flash-Lite classifier and Model Armor |
+| Input guard | Instructions only | Plus Flash-Lite classifier and Model Armor |
 | PII | Column removal + salted customer keys in rewrite, no per-customer output, output scrubber | Plus aggregation threshold policy (group sizes), DLP, KMS-based deterministic encryption |
 | Output checks | PII scrubber, numeric grounding with unverified figures listed in the answer, code-appended definitions | Plus an LLM judge on a sample |
 | State | SQLite | Firestore, Agent Engine sessions, Memory Bank |
@@ -717,9 +721,10 @@ Setup instructions (both `uv` and `pip install -r requirements.txt`) and an exam
 
 ## 10. Risks & open questions
 
+- **The grounding check only knows this turn's queries.** A follow-up answer that restates a figure from an earlier turn is listed as unverified. Widening it to the session would hide stale numbers, so the false alarm is the safer failure.
 - **The model can still state a figure that is not in the results.** Arithmetic is kept in SQL and code, and the grounding check lists unverified figures in the answer, but it does not block them, and it cannot verify multi-step derivations (e.g. a sum over a subset of rows). Long reports with many derived figures are the most exposed; the report eval scenario shows occasional flags. Production options: regenerate on a flag, or the critic pass for long reports (§5.2).
 - **The SQL guard is an allow-list parser, and parsers have gaps.** Two reviews found real bypasses (§6.2). It must not be the only layer: the dry-run backstop exists in the prototype, and authorized views with row access policies are mandatory in production.
-- **Small groups.** The guard stops per-customer rows, not small aggregates: a group of two customers in a niche brand is still revealing. With about 2.7k brands this makes the aggregation threshold policy mandatory in production.
+- **Small groups.** The guard stops per-customer rows, not small aggregates. Grouping by several attributes at once (age, gender, state, signup month) yields groups of one, and a niche brand has few customers to begin with. The guard is a first filter; with about 2.7k brands the aggregation threshold policy is mandatory in production.
 - **Free-tier limits during testing.** Measured: 4 LLM calls per analytics question; Flash-Lite allows 500 requests per day (about 120 questions), Flash only 20. About 3% of calls failed during load spikes and were reported as "try again". Vertex AI is a configuration switch away (§7.2).
 - **Smaller models and complex questions.** Flash-Lite passes the eval suite but needs more guidance than a larger model. Production would use Flash for the analyst and keep the same code-side checks.
 - **Judge drift in auto-promotion.** This is mitigated by the human audit sample and the agreement tracking.
