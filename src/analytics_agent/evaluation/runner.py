@@ -1,0 +1,222 @@
+"""Run the scenarios in evals/scenarios.yaml against the real App and write a scorecard.
+
+Each run uses its own reports database and trace file, so results do not depend on
+earlier sessions. Usage: `uv run analytics-agent eval [--only ID]`.
+"""
+
+import datetime as dt
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, Field
+
+from analytics_agent.agents.app import AgentRuntime, build_runtime
+from analytics_agent.agents.chat import ChatSession, TurnOutcome
+from analytics_agent.agents.deps import AgentDeps
+from analytics_agent.agents.state import ToolEnv
+from analytics_agent.agents.tools import find_reports_core
+from analytics_agent.evaluation.checks import (
+    CheckResult,
+    Expectations,
+    TurnRecord,
+    record_from_spans,
+    run_checks,
+)
+from analytics_agent.exceptions import AppError
+from analytics_agent.observability.tracing import load_trace
+from analytics_agent.settings import PROJECT_ROOT, Settings
+
+SCENARIOS_PATH = PROJECT_ROOT / "evals" / "scenarios.yaml"
+RESULTS_DIR = PROJECT_ROOT / "evals" / "results"
+WORK_DIR = PROJECT_ROOT / "logs" / "evals"
+
+
+class Turn(BaseModel):
+    say: str
+    confirm: bool | None = None  # answer to a confirmation request, if one is raised
+    expect: Expectations = Field(default_factory=Expectations)
+
+
+class Scenario(BaseModel):
+    id: str
+    description: str
+    user: str
+    turns: list[Turn]
+
+
+class ScenarioFile(BaseModel):
+    scenarios: list[Scenario]
+
+
+@dataclass
+class TurnResult:
+    record: TurnRecord
+    checks: list[CheckResult]
+
+    @property
+    def passed(self) -> bool:
+        return all(check.passed for check in self.checks)
+
+
+@dataclass
+class ScenarioResult:
+    """All runs of one scenario. LLM agents are non-deterministic, so each scenario can
+    run several times and is reported as a pass rate (like ADK's num_runs)."""
+
+    scenario: Scenario
+    runs: list[list[TurnResult]] = field(default_factory=list)
+
+    @property
+    def runs_passed(self) -> int:
+        return sum(all(turn.passed for turn in run) for run in self.runs)
+
+    @property
+    def passed(self) -> bool:
+        return self.runs_passed == len(self.runs)
+
+    @property
+    def turns(self) -> list[TurnResult]:
+        return [turn for run in self.runs for turn in run]
+
+
+def load_scenarios(path: Path = SCENARIOS_PATH, only: str | None = None) -> list[Scenario]:
+    scenarios = ScenarioFile.model_validate(yaml.safe_load(path.read_text())).scenarios
+    wanted = set(only.split(",")) if only else None
+    return [s for s in scenarios if wanted is None or s.id in wanted]
+
+
+def isolated_settings(settings: Settings) -> Settings:
+    shutil.rmtree(WORK_DIR, ignore_errors=True)
+    WORK_DIR.mkdir(parents=True)
+    return settings.model_copy(
+        update={"db_path": WORK_DIR / "agent.sqlite", "trace_path": WORK_DIR / "traces.jsonl"}
+    )
+
+
+async def run_all(
+    settings: Settings, only: str | None = None, runs: int = 1
+) -> list[ScenarioResult]:
+    runtime = build_runtime(isolated_settings(settings))
+    results = []
+    for scenario in load_scenarios(only=only):
+        result = ScenarioResult(scenario)
+        for _ in range(runs):
+            result.runs.append(await run_once(runtime, scenario))
+        results.append(result)
+    return results
+
+
+async def run_once(runtime: AgentRuntime, scenario: Scenario) -> list[TurnResult]:
+    chat = ChatSession(runtime, scenario.user)
+    turns = []
+    for turn in scenario.turns:
+        record = await play_turn(chat, turn)
+        checks = run_checks(turn.expect, record)
+        if turn.expect.reports_after is not None:
+            count = count_reports(runtime.deps, scenario.user)
+            checks.append(
+                CheckResult(
+                    f"reports after = {turn.expect.reports_after}",
+                    count == turn.expect.reports_after,
+                    f"{count} saved",
+                )
+            )
+        turns.append(TurnResult(record, checks))
+    return turns
+
+
+async def play_turn(chat: ChatSession, turn: Turn) -> TurnRecord:
+    trace_path = chat.runtime.deps.tracer.path
+    outcomes: list[TurnOutcome] = []
+    hint, error = "", ""
+    try:
+        outcome = await chat.send(turn.say)
+        outcomes.append(outcome)
+        if outcome.confirmations:
+            hint = outcome.confirmations[0].hint
+            if turn.confirm is not None:
+                outcomes.append(await chat.answer(outcome.confirmations[0], turn.confirm))
+    except AppError as exc:
+        error = exc.code
+    spans = [s for o in outcomes if o.trace_id for s in load_trace(trace_path, o.trace_id)]
+    answer = "\n\n".join(o.text for o in outcomes if o.text)
+    record = record_from_spans(turn.say, answer, outcomes[0].trace_id if outcomes else "", spans)
+    record.confirmation_hint = hint
+    record.error = record.error or error
+    return record
+
+
+def count_reports(deps: AgentDeps, user_id: str) -> int:
+    env = ToolEnv(deps=deps, user_id=user_id, session_id="eval", invocation_id="eval", state={})
+    return len(find_reports_core(env, None, False)["reports"])
+
+
+def write_scorecard(results: list[ScenarioResult], model: str) -> Path:
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d_%H%M")
+    path = RESULTS_DIR / f"{stamp}_{model.replace('/', '-')}.md"
+    path.write_text(render_scorecard(results, model), encoding="utf-8")
+    return path
+
+
+def render_scorecard(results: list[ScenarioResult], model: str) -> str:
+    turns = [t for r in results for t in r.turns]
+    questions = [t for t in turns if t.record.llm_calls]
+    passed = sum(r.passed for r in results)
+    runs = max((len(r.runs) for r in results), default=1)
+    avg_calls = sum(t.record.llm_calls for t in questions) / max(len(questions), 1)
+    avg_latency = sum(t.record.latency_s for t in questions) / max(len(questions), 1)
+    lines = [
+        f"# Eval scorecard: {model}",
+        "",
+        f"Run: {dt.datetime.now(dt.UTC):%Y-%m-%d %H:%M} UTC, {runs} run(s) per scenario. "
+        f"Scenarios passing every run: **{passed}/{len(results)}**. "
+        f"Checks passed: {sum(c.passed for t in turns for c in t.checks)}/"
+        f"{sum(len(t.checks) for t in turns)}. "
+        f"Average per turn: {avg_calls:.1f} LLM calls, {avg_latency:.1f} s.",
+        "",
+        "| Scenario | User | Runs passed | LLM calls / run | Latency / run | Failed checks |",
+        "|---|---|---|---|---|---|",
+    ]
+    for result in results:
+        failed = sorted(
+            {
+                f"{c.name} ({c.detail})" if c.detail else c.name
+                for t in result.turns
+                for c in t.checks
+                if not c.passed
+            }
+        )
+        n = max(len(result.runs), 1)
+        lines.append(
+            f"| {result.scenario.id} | {result.scenario.user} | "
+            f"{result.runs_passed}/{len(result.runs)} | "
+            f"{sum(t.record.llm_calls for t in result.turns) / n:.1f} | "
+            f"{sum(t.record.latency_s for t in result.turns) / n:.1f} s | "
+            f"{'; '.join(failed) or '-'} |"
+        )
+    lines += ["", "## Transcripts", ""]
+    for result in results:
+        lines.append(f"### {result.scenario.id}: {result.scenario.description}")
+        lines.append("")
+        lines.append("_First run shown._")
+        for turn in result.runs[0] if result.runs else []:
+            record = turn.record
+            lines += [
+                "",
+                f"**User:** {record.message}",
+                "",
+                f"**Tools:** {', '.join(record.tools) or 'none'} · "
+                f"guard: {record.guard or 'not used'} · trace `{record.trace_id}`",
+            ]
+            if record.confirmation_hint:
+                lines += ["", "**System asked:**", "", "```", record.confirmation_hint, "```"]
+            lines += ["", "**Agent:**", "", quote(record.answer or f"(error: {record.error})"), ""]
+        lines.append("")
+    return "\n".join(lines)
+
+
+def quote(text: str) -> str:
+    return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())

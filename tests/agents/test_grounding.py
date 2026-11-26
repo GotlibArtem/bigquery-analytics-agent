@@ -30,3 +30,18 @@ def test_years_percentages_and_small_counts_are_not_checked(text: str) -> None:
 
 def test_no_query_results_means_nothing_to_check() -> None:
     assert ungrounded_figures("Revenue was $99,999.99", []) == []
+
+
+def test_negative_results_match_figures_written_with_words() -> None:
+    queries = [{"numbers": {"change": [-1288.52, 572.2]}}]
+
+    text = "Outerwear fell by 1,288.52 (about $1,289) while Active rose by 572.20."
+
+    assert ungrounded_figures(text, queries) == []
+
+
+def test_rounding_within_a_tenth_of_a_percent_is_not_flagged() -> None:
+    queries = [{"numbers": {"revenue": [17202.43]}}]
+
+    assert ungrounded_figures("Q3 revenue was $17,203.", queries) == []
+    assert ungrounded_figures("Q3 revenue was $17,250.", queries) == ["$17,250"]

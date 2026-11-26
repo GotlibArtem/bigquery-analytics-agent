@@ -1,5 +1,6 @@
 """Assemble the deployable ADK App (once per process) and the local Runner for the CLI."""
 
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Any
 
@@ -7,6 +8,8 @@ from google.adk.agents.run_config import RunConfig, ToolThreadPoolConfig
 from google.adk.apps.app import App, EventsCompactionConfig
 from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
 from google.adk.models import BaseLlm, FallbackModel, Gemini
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.reflect_retry_tool_plugin import ReflectAndRetryToolPlugin
 from google.adk.runners import Runner
 from google.adk.sessions.sqlite_session_service import SqliteSessionService
@@ -76,7 +79,20 @@ def build_claude(name: str, settings: Settings) -> BaseLlm:
         timeout=settings.model_timeout_s,
         max_retries=1,
     )
-    return AnthropicLlm(model=name, client=client)
+
+    class DevClaude(AnthropicLlm):
+        """Extended thinking off: thinking blocks are bound to the exact system prompt,
+        and ours renders per user state (metric overrides), so replayed history would
+        be rejected. Faster and cheaper for development anyway."""
+
+        async def generate_content_async(
+            self, llm_request: LlmRequest, stream: bool = False
+        ) -> AsyncGenerator[LlmResponse, None]:
+            llm_request.config.thinking_config = types.ThinkingConfig(thinking_budget=0)
+            async for response in super().generate_content_async(llm_request, stream):
+                yield response
+
+    return DevClaude(model=name, client=client)
 
 
 def build_app(deps: AgentDeps, model: BaseLlm | None = None) -> App:

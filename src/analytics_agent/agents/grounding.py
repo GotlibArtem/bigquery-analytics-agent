@@ -2,7 +2,8 @@
 
 Flags, never blocks: derived figures (shares, differences) cannot be matched exactly.
 Checked: amounts with a currency sign, thousands separators, decimals or a K/M suffix.
-Matched against every returned value and column totals, at the displayed precision.
+Matched against every returned value and column totals, at the displayed precision or
+within 0.1% (so rounding a figure for an executive summary is not flagged).
 Percentages and plain small integers (years, counts like "top 5") are not checked.
 """
 
@@ -15,6 +16,7 @@ FIGURE = re.compile(
     r"(?P<suf>[KkMm](?![a-zA-Z]))?(?!\s*%)"
 )
 YEARS = range(1990, 2101)
+RELATIVE_TOLERANCE = 0.001
 
 
 def extract_figures(text: str) -> list[tuple[str, float, float]]:
@@ -29,7 +31,7 @@ def extract_figures(text: str) -> list[tuple[str, float, float]]:
             continue
         decimals = len(raw.split(".")[1]) if has_decimals else 0
         scale = {"k": 1e3, "m": 1e6}.get((match.group("suf") or "").lower(), 1.0)
-        tolerance = 0.5 * 10**-decimals * scale
+        tolerance = max(0.5 * 10**-decimals * scale, RELATIVE_TOLERANCE * value * scale)
         figures.append((match.group(0), value * scale, tolerance))
     return figures
 
@@ -50,5 +52,6 @@ def ungrounded_figures(text: str, queries: Iterable[Mapping[str, Any]]) -> list[
     return [
         written
         for written, value, tolerance in extract_figures(text)
-        if not any(abs(value - source) <= tolerance + 1e-9 for source in sources)
+        # Signs are often expressed in words ("fell by 1,288.52"), so compare magnitudes.
+        if not any(abs(value - abs(source)) <= tolerance + 1e-9 for source in sources)
     ]
