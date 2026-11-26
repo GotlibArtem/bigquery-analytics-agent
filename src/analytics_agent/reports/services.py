@@ -27,6 +27,8 @@ from analytics_agent.reports.models import (
     DeletionPlan,
     DeletionPreview,
     DeletionResult,
+    Entity,
+    EntityKind,
     PlanStatus,
     Report,
     ReportCriteria,
@@ -60,6 +62,7 @@ class SaveReport(BaseService[Report]):
     title: str
     body: str
     sql_queries: tuple[str, ...]
+    scope_brands: frozenset[str] | None = None  # the owner's brand scope, if restricted
     now: dt.datetime = field(default_factory=utc_now)
 
     def get_validators(self) -> list[Callable[[], None]]:
@@ -84,7 +87,7 @@ class SaveReport(BaseService[Report]):
             title=self.title.strip(),
             body=scrubbed.text,
             sql_queries=self.sql_queries,
-            entities=extract_entities(self.sql_queries, self.catalogue),
+            entities=self.entities(),
             created_at=self.now,
         )
         with self.repo.transaction():
@@ -98,6 +101,16 @@ class SaveReport(BaseService[Report]):
             },
         )
         return report
+
+    def entities(self) -> frozenset[Entity]:
+        """Entities from SQL filters. Queries of a brand-scoped user need no brand filter
+        (the scope is applied by the data layer), so an analysis without one is about all
+        of the user's brands and is tagged with them."""
+        found = extract_entities(self.sql_queries, self.catalogue)
+        has_brand = any(entity.kind is EntityKind.BRAND for entity in found)
+        if self.sql_queries and not has_brand and self.scope_brands:
+            found |= {Entity(EntityKind.BRAND, brand) for brand in self.scope_brands}
+        return found
 
 
 @dataclass

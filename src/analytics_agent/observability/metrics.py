@@ -65,17 +65,20 @@ def compute_metrics(path: Path) -> AgentMetrics:
                 metrics.pii_redactions += int(span["attributes"].get("pii_redactions") or 0)
             elif span["name"] == "grounding_check" and span["status"] == "error":
                 metrics.ungrounded_answers += 1
-        turn = next((s for s in spans if s["name"] == "turn"), None)
+        # ADK resumes a confirmed tool call in the same invocation, so one trace can hold
+        # the question turn and the confirmation turn.
+        turns = [s for s in spans if s["name"] == "turn"]
+        for item in turns:
+            tool_calls.append(int(item["attributes"].get("tool_calls") or 0))
+            if item["attributes"].get("budget_refusals"):
+                errors["budget_exhausted"] += 1
+            if item["attributes"].get("kind") == "confirmation":
+                answer = "approved" if item["attributes"].get("confirmed") else "rejected"
+                confirmations[answer] += 1
+        turn = next((t for t in turns if t["attributes"].get("kind") != "confirmation"), None)
         if turn is None:
             continue
         attrs = turn["attributes"]
-        tool_calls.append(int(attrs.get("tool_calls") or 0))
-        if attrs.get("budget_refusals"):
-            errors["budget_exhausted"] += 1
-
-        if attrs.get("kind") == "confirmation":
-            confirmations["approved" if attrs.get("confirmed") else "rejected"] += 1
-            continue
 
         metrics.questions += 1
         llm_calls += int(attrs.get("llm_calls") or 0)

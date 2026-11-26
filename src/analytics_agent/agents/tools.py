@@ -208,6 +208,7 @@ def save_report_core(env: ToolEnv, title: str, body: str) -> ToolResult:
             title=title,
             body=body,
             sql_queries=tuple(q["sql"] for q in queries),
+            scope_brands=env.scope.brands,
         )()
     except AppError as exc:
         return error_result(exc)

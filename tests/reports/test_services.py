@@ -122,6 +122,24 @@ def test_save_report_scrubs_pii_from_body(repo: ReportRepository) -> None:
     assert "[REDACTED_EMAIL]" in stored.body
 
 
+def test_save_report_without_brand_filter_is_tagged_with_scope_brands(
+    repo: ReportRepository,
+) -> None:
+    report = SaveReport(
+        repo=repo,
+        catalogue=CATALOGUE,
+        owner_id=OWNER,
+        session_id=SESSION,
+        title="Revenue by brand",
+        body="Findings.",
+        sql_queries=("SELECT brand, SUM(sale_price) AS r FROM products GROUP BY brand",),
+        scope_brands=frozenset({"Levi's", "Calvin Klein"}),
+        now=NOW,
+    )()
+
+    assert {e.value for e in report.entities} == {"Levi's", "Calvin Klein"}
+
+
 @pytest.mark.parametrize("title", ["", "   ", "x" * 201])
 def test_save_report_invalid_title_is_rejected(repo: ReportRepository, title: str) -> None:
     with pytest.raises(InvalidReportError):

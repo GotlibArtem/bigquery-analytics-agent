@@ -107,8 +107,8 @@ async def ask(chat: ChatSession, text: str) -> str:
 async def handle_confirmations(chat: ChatSession, outcome: TurnOutcome) -> TurnOutcome:
     """The approval prompt shows the list rendered from the database by the tool."""
     while outcome.confirmations:
-        if outcome.text:
-            ui.answer(outcome.text, outcome.trace_id)
+        # The model's own wording is not shown here: the user approves what the tool
+        # rendered from the database.
         request = outcome.confirmations[0]
         ui.confirmation(request.hint or f"Approve {request.tool_name}?")
         approved = Confirm.ask("Approve?", default=False, console=ui.console)

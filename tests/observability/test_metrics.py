@@ -53,8 +53,9 @@ def traces(tmp_path: Path) -> Path:
         span("t2", "bigquery", rows=0, bytes_processed=3_000_000),
         span("t2", "grounding_check", "error", ungrounded=["$1.00"]),
         turn("t2", duration_ms=8000, llm_calls=6, tool_calls=5),
-        # t3: confirmation turn, user said no
-        turn("t3", kind="confirmation", confirmed=False, llm_calls=1),
+        # t3: a delete question and, in the same trace, its confirmation turn (user said no)
+        turn("t3", duration_ms=1000, llm_calls=2, tool_calls=1),
+        turn("t3", kind="confirmation", confirmed=False, llm_calls=1, tool_calls=1),
         # t4: model unavailable after the budget refused calls; a scrubber hit
         span("t4", "output_guard", "error", pii_redactions=1),
         turn(
@@ -75,8 +76,8 @@ def traces(tmp_path: Path) -> Path:
 def test_compute_metrics_reliability(traces: Path) -> None:
     metrics = compute_metrics(traces)
 
-    assert metrics.questions == 3
-    assert metrics.success_rate == pytest.approx(2 / 3)
+    assert metrics.questions == 4
+    assert metrics.success_rate == pytest.approx(3 / 4)
     assert metrics.errors_by_class == {"llm_error": 1, "guard_reject": 1, "budget_exhausted": 1}
     assert metrics.fallback_activations == 1
 
@@ -98,8 +99,8 @@ def test_compute_metrics_quality_safety_and_cost(traces: Path) -> None:
     assert metrics.pii_redactions == 1
     assert metrics.confirmations == {"answered": 1, "approved": 0, "rejected": 1}
     assert metrics.bq_bytes_total == 4_000_000
-    assert metrics.tokens_per_question == pytest.approx(1650 / 3)
-    assert metrics.llm_calls_per_question == pytest.approx(18 / 3)
+    assert metrics.tokens_per_question == pytest.approx(1650 / 4)
+    assert metrics.llm_calls_per_question == pytest.approx(20 / 4)
     assert metrics.max_tool_calls_per_turn == 10
 
 
