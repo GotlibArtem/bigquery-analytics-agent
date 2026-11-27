@@ -85,7 +85,7 @@ class SaveReport(BaseService[Report]):
             id=str(uuid.uuid4()),
             owner_id=self.owner_id,
             session_id=self.session_id,
-            title=self.title.strip(),
+            title=scrub_pii(self.title.strip()).text,
             body=scrubbed.text,
             sql_queries=self.sql_queries,
             entities=self.entities(),

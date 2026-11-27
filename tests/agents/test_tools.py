@@ -10,6 +10,7 @@ import pytest
 from google.adk.tools.tool_confirmation import ToolConfirmation
 
 from analytics_agent.agents.answer import finalize_answer
+from analytics_agent.agents.deletion import delete_reports_core
 from analytics_agent.agents.deps import AgentDeps
 from analytics_agent.agents.orchestrator import metrics_used
 from analytics_agent.agents.state import (
@@ -20,7 +21,6 @@ from analytics_agent.agents.state import (
     all_queries,
 )
 from analytics_agent.agents.tools import (
-    delete_reports_core,
     describe_dataset_core,
     run_query_core,
     save_report_core,
@@ -100,6 +100,22 @@ def test_run_query_empty_result_hints_to_check_filters(deps: AgentDeps) -> None:
 
     assert result["row_count"] == 0
     assert "Check the filters" in result["hint"]
+
+
+def test_run_query_returns_change_between_totals_of_one_measure(deps: AgentDeps) -> None:
+    deps.bigquery = FakeBigQuery(  # type: ignore[assignment]
+        rows=[
+            {"brand": "A", "revenue_prev": 100.0, "revenue": 150.0, "revenue_change_pct": 50.0},
+            {"brand": "B", "revenue_prev": 300.0, "revenue": 330.0, "revenue_change_pct": 10.0},
+        ]
+    )
+
+    result = run_query_core(env_for(deps), "SELECT brand FROM products GROUP BY brand", "q")
+
+    # 480 against 400: not the average of the two brands' percentages.
+    assert result["total_changes"] == {
+        "revenue_prev -> revenue": {"change": 80.0, "change_pct": 20.0}
+    }
 
 
 def test_run_query_returns_column_sums_computed_in_code(deps: AgentDeps) -> None:
@@ -193,6 +209,19 @@ def test_delete_phase_one_asks_with_list_rendered_from_database(deps: AgentDeps)
     assert len(find_titles(deps)) == 1  # nothing deleted yet
 
 
+def test_delete_asked_again_in_the_same_turn_does_not_prompt_twice(deps: AgentDeps) -> None:
+    save(deps, "Levi's revenue")
+    ask = ConfirmationRecorder()
+    env = env_for(deps)
+
+    delete_reports_core(env, {"entity": "Levi's"}, None, ask)
+    again = delete_reports_core(env, {"all_reports": True}, None, ask)
+
+    assert len(ask.calls) == 1
+    assert again["status"] == "awaiting_user_confirmation"
+    assert "already awaiting" in again["detail"]
+
+
 def test_delete_phase_two_confirmed_deletes(deps: AgentDeps) -> None:
     save(deps, "Levi's revenue")
     ask = ConfirmationRecorder()
@@ -257,6 +286,15 @@ def test_finalize_answer_appends_definitions_footer_from_code(deps: AgentDeps) -
 
     assert final.startswith("Levi's made $6,212.85.\n\nDefinitions used: **revenue**: Sum of")
     assert "revenue is all sales" not in final
+
+
+def test_finalize_answer_scrubs_pii_inside_the_app_and_traces_it(deps: AgentDeps) -> None:
+    final = finalize_answer(deps, "Write to jane.doe@example.com about it.", {}, "turn-1")
+
+    assert "jane.doe@example.com" not in final
+    assert "[REDACTED_EMAIL]" in final
+    spans = [s for s in load_spans(deps.tracer.path) if s["trace_id"] == "turn-1"]
+    assert [(s["name"], s["attributes"]["pii_redactions"]) for s in spans] == [("output_guard", 1)]
 
 
 def test_finalize_answer_flags_ungrounded_figures_in_trace(deps: AgentDeps) -> None:

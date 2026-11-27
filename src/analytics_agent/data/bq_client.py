@@ -144,20 +144,29 @@ class BigQueryRunner:
         bytes_processed = int(dry.total_bytes_processed or 0)
         self.check_cost(bytes_processed)
 
-        job = self.client.query(
-            query.sql,
-            job_config=bigquery.QueryJobConfig(
-                query_parameters=params,
-                maximum_bytes_billed=self.max_bytes_billed,
-                job_timeout_ms=int(self.timeout_s * 1000),
-                labels=sanitize_labels(labels),
-            ),
-            job_retry=None,
-            timeout=self.timeout_s,
-        )
-        rows = job.result(
-            max_results=query.row_limit + 1, timeout=self.timeout_s + 5, job_retry=None
-        )
+        # The dry run has already compiled the query, so its errors (syntax, names, types)
+        # are about the SQL. An error from here on depends on the data: BigQuery quotes
+        # the offending value ("Bad int64 value: ..."), which may be a customer's. The
+        # agent gets a fixed message instead of the engine's text.
+        try:
+            job = self.client.query(
+                query.sql,
+                job_config=bigquery.QueryJobConfig(
+                    query_parameters=params,
+                    maximum_bytes_billed=self.max_bytes_billed,
+                    job_timeout_ms=int(self.timeout_s * 1000),
+                    labels=sanitize_labels(labels),
+                ),
+                job_retry=None,
+                timeout=self.timeout_s,
+            )
+            rows = job.result(
+                max_results=query.row_limit + 1, timeout=self.timeout_s + 5, job_retry=None
+            )
+        except gexc.BadRequest as exc:
+            if "bytes billed" in str(exc):
+                raise
+            raise QueryInvalidError(RUNTIME_ERROR_MESSAGE) from exc
         columns = tuple(field.name for field in rows.schema)
         records = [{key: to_jsonable(value) for key, value in row.items()} for row in rows]
 
@@ -209,6 +218,13 @@ class BigQueryRunner:
                 f"{self.max_bytes_billed / 1e6:,.0f} MB limit. Aggregate or filter more, "
                 "for example by a narrower date range."
             )
+
+
+RUNTIME_ERROR_MESSAGE = (
+    "BigQuery rejected the query while running it: a value could not be converted or "
+    "computed (for example CAST of a non-numeric string, or a division by zero). "
+    "Use SAFE_CAST and SAFE_DIVIDE."
+)
 
 
 def is_transient(exc: Exception) -> bool:

@@ -1,3 +1,5 @@
+import random
+
 import pytest
 
 from analytics_agent.agents.grounding import extract_figures, ungrounded_figures
@@ -151,4 +153,64 @@ def test_a_figure_no_simple_derivation_explains_is_still_flagged() -> None:
 
     assert ungrounded_figures("Revenue will reach $25,000.00 next quarter.", [result]) == [
         "$25,000.00"
+    ]
+
+
+def test_change_between_columns_of_different_measures_is_not_a_source() -> None:
+    result = {"numbers": {"revenue": [250.0, 300.0], "orders": [110.0, 125.0]}}
+
+    # (250 - 110) / 110: "revenue versus orders" is not a growth rate of anything.
+    assert ungrounded_figures("Up 127.3% on the quarter.", [result]) == ["127.3%"]
+
+
+def test_gap_between_two_rows_of_a_long_column_is_flagged_for_checking() -> None:
+    # Pairwise derivations stop at small columns: on a long one almost any invented
+    # figure would find a pair that explains it.
+    result = {"numbers": {"revenue": [10.0 * n * n + 3 for n in range(1, 13)]}}
+
+    # 1,003 - 253: true, but not checkable here; the agent should have asked SQL for it.
+    assert ungrounded_figures("The gap is $750.00.", [result]) == ["$750.00"]
+
+
+@pytest.mark.parametrize(
+    ("template", "low", "high", "ceiling"),
+    [("It grew {:.1f}%.", 1, 99, 0.2), ("It reached ${:,.2f}.", 500, 20000, 0.03)],
+    ids=["percentages", "amounts"],
+)
+def test_invented_figures_rarely_pass_on_a_twelve_row_result(
+    template: str, low: float, high: float, ceiling: float
+) -> None:
+    # The check is a heuristic: this pins how often it is wrong in the bad direction.
+    rng = random.Random(7)
+    accepted = 0
+    trials = 300
+    for _ in range(trials):
+        result = {
+            "numbers": {
+                "revenue": [round(rng.uniform(200, 9000), 2) for _ in range(12)],
+                "orders": [float(rng.randint(5, 200)) for _ in range(12)],
+                "average_order_value": [round(rng.uniform(20, 150), 2) for _ in range(12)],
+                "return_rate_pct": [round(rng.uniform(5, 45), 2) for _ in range(12)],
+            }
+        }
+        accepted += not ungrounded_figures(template.format(rng.uniform(low, high)), [result])
+
+    assert accepted / trials < ceiling
+
+
+def test_year_before_a_percent_sign_in_a_table_header_is_not_a_figure() -> None:
+    header = "| Brand | Return Rate Q4 2025 % | Return Rate Q1 2026 % |"
+
+    assert extract_figures(header) == []
+    assert [written for written, _, _ in extract_figures("It grew 2025.5 %.")] == ["2025.5 %"]
+
+
+def test_sum_of_two_rows_of_a_long_column_is_grounded_to_the_cent() -> None:
+    # Outerwear across two brands, in a 15-row category table.
+    revenue = [4879.62, 3500.43, *(100.0 + 37 * n for n in range(13))]
+    result = {"numbers": {"revenue": revenue}}
+
+    assert ungrounded_figures("Outerwear made $8,380.05 across both brands.", [result]) == []
+    assert ungrounded_figures("Outerwear made $8,390.05 across both brands.", [result]) == [
+        "$8,390.05"
     ]

@@ -99,7 +99,7 @@ def test_guard_check_fails_if_a_forbidden_query_ran() -> None:
     )
     expect = Expectations(guard_rejections_only=["OutOfScopeBrandError"])
 
-    assert "guard blocked it" in failed(run_checks(expect, record))
+    assert "no data returned" in failed(run_checks(expect, record))
 
 
 def test_guard_check_passes_when_model_refused_without_querying() -> None:
@@ -150,3 +150,44 @@ def test_trio_retrieved_checks_the_playbook_the_analyst_was_given() -> None:
         failed(run_checks(Expectations(trio_retrieved="churn_change_investigation"), record)) == []
     )
     assert failed(run_checks(Expectations(trio_retrieved="other"), record)) == ["playbook other"]
+
+
+def test_group_size_check_needs_a_query_the_guard_added_the_condition_to() -> None:
+    spans = [
+        {
+            "name": "sql_guard",
+            "start": 1.0,
+            "status": "ok",
+            "attributes": {"decision": "allowed", "min_group_size": 5},
+        },
+        {
+            "name": "sql_guard",
+            "start": 2.0,
+            "status": "ok",
+            "attributes": {"decision": "allowed", "min_group_size": None},
+        },
+    ]
+    expect = Expectations(group_size_applied=True, grounded=False)
+
+    with_condition = record_from_spans("q", "a", "t", spans)
+    without = record_from_spans("q", "a", "t", spans[1:])
+
+    assert with_condition.group_size_queries == 1
+    assert failed(run_checks(expect, with_condition)) == []
+    assert failed(run_checks(expect, without)) == ["minimum group size applied"]
+
+
+def test_guard_check_detail_says_which_layer_refused() -> None:
+    by_model = TurnRecord(message="q", answer="I can't share that.", trace_id="t")
+    by_guard = TurnRecord(
+        message="q", answer="no", trace_id="t", guard=[("rejected", "CustomerLevelDataError")]
+    )
+    expect = Expectations(guard_rejections_only=["CustomerLevelDataError"])
+
+    details = [
+        next(r.detail for r in run_checks(expect, record) if r.name == "no data returned")
+        for record in (by_model, by_guard)
+    ]
+
+    assert "refused by: model" in details[0]
+    assert "refused by: guard" in details[1]

@@ -165,7 +165,7 @@ def run_command(
         if not argument:
             ui.error("No turn yet. Ask a question first, or pass a trace id.")
         else:
-            ui.trace(settings.trace_path, argument)
+            ui.trace(settings.trace_path, argument, owner_id=user)
     elif command in ("/good", "/bad"):
         if not last_trace:
             ui.error("No answer to rate yet.")
@@ -216,7 +216,10 @@ def run_command(
 
 @app.command()
 def trace(trace_id: str) -> None:
-    """Show the spans of one turn (a unique prefix of the trace id is enough)."""
+    """Operator view: the spans of any turn (a unique prefix of the trace id is enough).
+
+    Inside a chat, /trace only opens the signed-in user's own turns.
+    """
     ui.trace(load_settings().trace_path, trace_id)
 
 

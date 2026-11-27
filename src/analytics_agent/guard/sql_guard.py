@@ -27,19 +27,9 @@ from analytics_agent.guard.exceptions import (
     UnknownTableError,
     UnsupportedSqlError,
 )
-from analytics_agent.guard.lineage import (
-    KEY_COUNTERS,
-    PersonLevels,
-    customer_key_in_reach,
-    derived_names,
-    filter_parts,
-    is_aggregated,
-    outer_selects,
-    references,
-    sources,
-    uses_names,
-)
+from analytics_agent.guard.lineage import sources
 from analytics_agent.guard.logical_schema import FORBIDDEN_COLUMNS, LOGICAL_TABLES
+from analytics_agent.guard.privacy import PeopleRules
 from analytics_agent.guard.scope_rewrite import (
     CTE_NAME_PATTERN,
     RESERVED_NAMES,
@@ -68,10 +58,6 @@ LITERAL_ONLY_NODES: tuple[type[exp.Expr], ...] = (exp.Array, exp.Unnest)
 # STRING_AGG may list product attributes ("categories of each brand"), read straight
 # from the products table and nothing else.
 LISTABLE_COLUMNS = frozenset({"brand", "category", "department"})
-CUSTOMER_LEVEL_HINT = (
-    "Results may not list individual customers (re-identification risk). Aggregate them, "
-    "e.g. COUNT(DISTINCT customer_key), or return only the measures of a ranking."
-)
 
 
 @dataclass(frozen=True)
@@ -114,9 +100,11 @@ class GuardSql(BaseService[GuardedQuery]):
         self.check_columns(tree)
         self.check_no_star(tree)
         self.check_brand_scope(tree)
+        self.check_shapes(tree)
         self.check_row_values(tree, agent_ctes)
-        self.check_customer_level(tree, agent_ctes)
-        thresholds = self.apply_min_group_size(tree)
+        people = PeopleRules(tree, self.min_group_size)
+        people.check()
+        thresholds = people.apply_thresholds()
         self.apply_row_limit(tree)
         self.graft_scoped_ctes(tree)
 
@@ -288,88 +276,28 @@ class GuardSql(BaseService[GuardedQuery]):
         row_names = {t.alias_or_name.lower() for t in tree.find_all(exp.Table)}
         row_names |= {q.alias.lower() for q in tree.find_all(exp.Subquery) if q.alias}
         row_names |= set(agent_ctes.names)
-        output_names = {
-            projection.alias.lower()
-            for select in tree.find_all(exp.Select)
-            for projection in select.expressions
-            if projection.alias
-        }
         for column in tree.find_all(exp.Column):
             name = column.name.lower()
-            if not column.table and name in row_names and name not in output_names:
+            if not column.table and name in row_names and not is_alias_reference(column):
                 raise CustomerLevelDataError(
                     f"'{column.name}' refers to a whole table row. Select individual columns."
                 )
 
-    def check_customer_level(self, tree: exp.Expr, agent_ctes: AgentCtes) -> None:
-        """The result may not identify or describe individual customers.
-
-        - Customer key: anything computed from customer_key (followed through CTEs and
-          subqueries by output name), except COUNT / COUNT(DISTINCT) /
-          APPROX_COUNT_DISTINCT, may not be returned or grouped on in the outer SELECT.
-        - Person attributes (age, gender, state, ...): a SELECT is person-level if its
-          rows still correspond to single customers, i.e. it reads customer data and
-          does not collapse it. Grouping by customer_key or order_id does not collapse:
-          MAX(age) per customer is that customer's age. A person-level outer SELECT may
-          not return person attributes.
-        Group sizes are not checked here: production applies BigQuery's aggregation
-        threshold policy (k distinct customers per group) at the engine.
-        """
-        key_names = derived_names(tree, {"customer_key"})
-        levels = PersonLevels(tree, key_names)
-        person_names = levels.person_names()
-        for select in outer_selects(tree):
-            person_level = levels.is_person_level(select)
-            for projection in select.expressions:
-                if references(projection, key_names, KEY_COUNTERS):
-                    raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
-                if person_level and references(projection, person_names, ()):
-                    raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
-            # Rows per order or per customer, picked by who the customer is: the filter
-            # itself tells the reader each row's age or state.
-            if person_level and any(
-                references(part, person_names, ()) for part in filter_parts(select)
-            ):
-                raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
+    def check_shapes(self, tree: exp.Expr) -> None:
+        """Table operators that rename or reshape columns behind the name-based checks."""
+        if tree.find(exp.Pivot, exp.MatchRecognize):
+            raise UnsupportedSqlError(
+                "PIVOT, UNPIVOT and MATCH_RECOGNIZE are not allowed. Use GROUP BY with "
+                "one row per group."
+            )
+        for alias in tree.find_all(exp.TableAlias):
+            if alias.columns and not isinstance(alias.parent, exp.Unnest):
+                raise UnsupportedSqlError(
+                    "Column lists on table aliases are not allowed. Alias each column "
+                    "in the SELECT list."
+                )
 
     # --- Rewrite -----------------------------------------------------------------------
-
-    def apply_min_group_size(self, tree: exp.Expr) -> int:
-        """k-anonymity for aggregates about people. Returns how many SELECTs it changed.
-
-        Any aggregating SELECT that uses a customer attribute (in its output, GROUP BY,
-        WHERE, JOIN condition, HAVING, QUALIFY or ORDER BY) gets
-        `HAVING COUNT(DISTINCT customer_key) >= k`, so a group that describes
-        fewer than k customers is left out of the result. This is what makes "MAX(age)
-        per line item" or "revenue of the one 33-year-old in Ohio" return nothing,
-        whatever the query groups by. A SELECT that uses customer attributes but has no
-        customer_key within reach is refused: there the group size cannot be known.
-        Production enforces the same rule in the engine (aggregation threshold policy).
-        """
-        key_names = derived_names(tree, {"customer_key"})
-        person_names = PersonLevels(tree, key_names).person_names()
-        ctes = {cte.alias.lower(): cte.this for cte in tree.find_all(exp.CTE)}
-        changed = 0
-        for select in list(tree.find_all(exp.Select)):
-            if not is_aggregated(select) or not uses_names(select, person_names):
-                continue
-            key = customer_key_in_reach(select, key_names, ctes)
-            if key is None:
-                raise CustomerLevelDataError(
-                    "A query that groups or filters by customer attributes must read "
-                    "customer_key in the same SELECT (join customers, or keep customer_key "
-                    f"in the CTE it reads), so groups of fewer than {self.min_group_size} "
-                    "customers can be left out."
-                )
-            threshold = exp.GTE(
-                this=exp.Count(this=exp.Distinct(expressions=[key])),
-                expression=exp.Literal.number(self.min_group_size),
-            )
-            having = select.args.get("having")
-            condition = threshold if having is None else exp.and_(having.this, threshold)
-            select.set("having", exp.Having(this=condition))
-            changed += 1
-        return changed
 
     def apply_row_limit(self, tree: exp.Expr) -> None:
         cap = self.max_rows + 1
@@ -417,6 +345,22 @@ def is_brand_column(node: exp.Expr | None) -> bool:
     if isinstance(node, exp.Lower | exp.Upper):
         node = node.this
     return isinstance(node, exp.Column) and node.name.lower() == "brand"
+
+
+def is_alias_reference(column: exp.Column) -> bool:
+    """True if an unqualified name in GROUP BY / HAVING / QUALIFY / ORDER BY refers to an
+    output alias of its own SELECT (`COUNT(...) AS customers ... ORDER BY customers`)."""
+    select = column.find_ancestor(exp.Select)
+    if select is None:
+        return False
+    aliases = {projection.alias.lower() for projection in select.expressions if projection.alias}
+    if column.name.lower() not in aliases:
+        return False
+    clauses = [select.args.get(name) for name in ("group", "having", "qualify", "order")]
+    return any(
+        clause is not None and any(node is column for node in clause.find_all(exp.Column))
+        for clause in clauses
+    )
 
 
 def reads_only_products(select: exp.Select, agent_ctes: AgentCtes) -> bool:

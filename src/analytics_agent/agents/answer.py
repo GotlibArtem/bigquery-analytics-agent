@@ -1,10 +1,11 @@
-"""Finalize the orchestrator's answer in code: definitions footer and grounding check.
+"""Finalize the orchestrator's answer in code: PII scrub, grounding check, definitions.
 
 The client requires every answer to state the metric definitions it used. The model is
 told not to write them; the footer is built here from metrics.yaml plus the user's
 overrides, for exactly the metrics the analyst reported applying. Figures in the answer
 are checked against this turn's query results; unverified ones are traced and listed in
-the answer for the user, never silently dropped or blocked.
+the answer for the user, never silently dropped or blocked. The PII scrub runs here,
+inside the App, so every client gets it and the session history keeps the scrubbed text.
 """
 
 import logging
@@ -18,6 +19,7 @@ from analytics_agent.agents.state import (
     definitions_used,
     turn_queries,
 )
+from analytics_agent.guard.output_scrubber import scrub_pii
 from analytics_agent.semantic.metrics import definitions_footer
 
 logger = logging.getLogger(__name__)
@@ -32,7 +34,19 @@ MODEL_DEFINITIONS_LINE = re.compile(
 
 
 def finalize_answer(deps: AgentDeps, text: str, state: StateLike, invocation_id: str) -> str:
-    body = MODEL_DEFINITIONS_LINE.sub("", text).rstrip()
+    scrubbed = scrub_pii(MODEL_DEFINITIONS_LINE.sub("", text).rstrip())
+    body = scrubbed.text
+    if scrubbed.redactions:
+        # Should never fire: the scoped views expose no PII columns. If it does, a layer
+        # above failed, so it is traced as an error and counted in /metrics.
+        logger.error("answer_pii_redacted", extra={"redactions": scrubbed.redactions})
+        deps.tracer.record(
+            invocation_id,
+            "output_guard",
+            "error",
+            None,
+            pii_redactions=sum(scrubbed.redactions.values()),
+        )
 
     queries = turn_queries(state, invocation_id)
     ungrounded = ungrounded_figures(body, queries)

@@ -54,7 +54,7 @@ class Settings(BaseSettings):
 
     # --- Budgets (per user turn, both agents together) ---
     # A lookup costs 4 LLM calls, an investigation ("why" question: up to 4 queries in one
-    # analyst call) 7, a report with two or three analyst calls 8-10.
+    # analyst call) 7, a report with two analyst calls 6-8.
     max_llm_calls_per_turn: int = 12  # then tools are refused and the model must answer
     max_llm_calls_hard: int = 16  # ADK RunConfig backstop per invocation
     max_tool_calls: int = 14

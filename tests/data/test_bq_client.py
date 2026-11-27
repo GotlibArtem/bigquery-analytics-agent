@@ -214,6 +214,19 @@ def test_run_bad_request_maps_to_invalid_query_without_internals() -> None:
     assert SOURCE_DATASET not in detail
 
 
+def test_run_error_raised_while_executing_does_not_carry_the_engine_text() -> None:
+    # A failed CAST quotes the value it choked on, which can be a customer's data.
+    error = gexc.BadRequest("Bad int64 value: 3f9a...c1|Ohio|33")
+    client = FakeClient(executions=[error])
+
+    with pytest.raises(QueryInvalidError) as exc_info:
+        make_runner(client).run(guarded(), labels={})
+
+    detail = str(exc_info.value)
+    assert "Ohio" not in detail
+    assert "SAFE_CAST" in detail
+
+
 def test_run_bad_request_is_not_retried_and_does_not_trip_breaker() -> None:
     breaker = CircuitBreaker(name="BigQuery", failure_threshold=1)
     client = FakeClient(dry_runs=[gexc.BadRequest("Syntax error")])
