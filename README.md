@@ -251,13 +251,21 @@ Measured with an AI Studio key, 24–27 November 2026:
   | Schema question, saving a preference | 2 | 3 s |
   | Lookup (one figure, table or comparison) | 4 | 5–9 s |
   | "Why" question (up to 4 queries in one analyst call) | 7 | 15–25 s |
-  | Report (two analyses requested together) | 6–8 | 13–17 s |
+  | Report (two analyses requested together) | 6–8 | 13–20 s |
 
 - A turn is capped at 12 LLM calls (then tools are refused and the model must answer),
   16 as a hard stop, and 180 seconds in total.
+- **On a free AI Studio key** the limits that matter are requests per minute and per
+  day (yours are shown at <https://aistudio.google.com/rate-limit>). Count in requests:
+  a lookup is 4, a "why" question or a report 7, a refusal 1. One pass of the eval suite
+  makes 80–90 requests, so `eval --runs 3` needs about 250; a manual check of the three
+  example questions from the assignment needs about 20.
 - When Gemini is rate-limited or overloaded, the agent retries, falls back to the other
-  model, and otherwise tells you when to try again. It does not crash the session.
-- One pass of the eval suite makes 80–90 model requests.
+  model, and otherwise tells you which limit it hit: "try again in a minute" or "the
+  daily request limit is used up". It does not crash the session.
+- Tokens and cost per kind of turn (a lookup is about 13,000 input tokens and half a
+  cent on Flash-Lite, a report about 33,000 and 2.5 cents) are in
+  [docs/token-usage.md](docs/token-usage.md).
 
 Gemini can also run through Vertex AI with no code changes:
 `AGENT_USE_VERTEXAI=true` in `.env` (uses your gcloud login, no API key).

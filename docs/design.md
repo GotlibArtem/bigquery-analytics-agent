@@ -802,11 +802,11 @@ Network: Agent Engine and the gateway sit inside a VPC Service Controls perimete
 
 | Turn | LLM calls | Input tokens | Output tokens | BigQuery scanned |
 |---|---|---|---|---|
-| Lookup | 4 | about 12,000 | about 650 | about 7 MB |
-| "Why" question | 6 to 7 | about 30,000 | about 2,500 | about 36 MB (3 to 4 queries, joins with customers) |
-| Report | 6 to 8 | 24,000 to 38,000 | about 5,000 | about 14 MB (2 queries) |
+| Lookup | 4 | 13,000 to 17,000 | 400 to 2,000 | about 7 MB |
+| "Why" question | 7 | about 36,000 | about 3,000 | 23 to 39 MB (3 to 4 queries, joins with customers) |
+| Report | 7 | about 33,000 | about 6,300 | about 26 MB (3 queries) |
 
-Input tokens dominate: the instruction (schema, metric definitions, playbooks) is resent on each call. That prefix is static per user and day, which is what Gemini context caching is for in production. At Flash-tier prices this is a fraction of a cent per question. For 200 executives asking 20 questions a working day, BigQuery scans on the order of 1 TB a month on this dataset, about the size of the on-demand free tier; on a real warehouse the secure views would be partitioned by date and the byte limit per query (2 GB) is the control. The costs that actually need watching are the offline ones on the Pro tier (the judge, Trio promotion), which is why they are sampled and batched.
+Input tokens dominate: the instruction (schema, metric definitions, playbooks) is resent on each call. That prefix is static per user and day, which is what Gemini context caching is for in production. At the Flash-Lite list prices found in November 2026 a lookup costs about half a cent, a "why" question about 2 cents and a report about 2.5 cents; 200 executives at 20 turns a day come to roughly $800 a month on Flash-Lite and a few thousand on Flash before caching. The call-by-call breakdown, the per-scenario table and the levers are in [token-usage.md](token-usage.md). For 200 executives asking 20 questions a working day, BigQuery scans on the order of 1 TB a month on this dataset, about the size of the on-demand free tier; on a real warehouse the secure views would be partitioned by date and the byte limit per query (2 GB) is the control. The costs that actually need watching are the offline ones on the Pro tier (the judge, Trio promotion), which is why they are sampled and batched.
 
 **Capacity.** Low concurrency by design (tens to hundreds of users). Agent Engine scales instances; the limits are Vertex AI throughput (provisioned throughput removes 429s under load) and BigQuery concurrent queries (not close at this volume). All per-turn state is keyed by invocation, so instances share nothing but the session store.
 
