@@ -3,20 +3,27 @@ import pytest
 from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 from google.genai import errors as genai_errors
 
-from analytics_agent.agents.errors import classify_turn_error, error_class
+from analytics_agent.agents.errors import (
+    ModelConfigError,
+    TurnTimeoutError,
+    UnexpectedTurnError,
+    classify_turn_error,
+    error_class,
+    turn_error,
+)
 
 
 def client_error(code: int, message: str) -> genai_errors.ClientError:
     return genai_errors.ClientError(code, {"error": {"code": code, "message": message}})
 
 
-def test_classify_daily_quota_tells_user_to_wait_or_configure() -> None:
-    exc = client_error(429, "Generate content requests per day limit exceeded on Free Tier")
+def test_classify_daily_limit_tells_user_to_wait_or_configure() -> None:
+    exc = client_error(429, "Generate content requests per day limit exceeded")
 
     error = classify_turn_error(exc)
 
     assert error is not None
-    assert "daily quota" in str(error)
+    assert "daily request limit" in str(error)
 
 
 def test_classify_rate_limit_suggests_retry_soon() -> None:
@@ -42,12 +49,45 @@ def test_classify_overload_is_temporary(exc: Exception) -> None:
 
 
 @pytest.mark.parametrize(
-    "exc",
-    [client_error(400, "invalid argument"), ValueError("bug")],
-    ids=["400", "bug"],
+    ("exc", "expected"),
+    [
+        (client_error(400, "API key not valid. Please pass a valid API key."), "API key"),
+        (client_error(404, "models/gemini-x is not found"), "AGENT_MODEL"),
+        (client_error(403, "permission denied"), "not allowed"),
+    ],
+    ids=["bad-key", "unknown-model", "forbidden"],
 )
-def test_classify_other_errors_are_not_hidden(exc: Exception) -> None:
-    assert classify_turn_error(exc) is None
+def test_classify_rejected_request_explains_the_configuration(
+    exc: Exception, expected: str
+) -> None:
+    error = classify_turn_error(exc)
+
+    assert isinstance(error, ModelConfigError)
+    assert expected in str(error)
+    assert error_class(exc) == "config_error"
+
+
+def test_classify_network_failure_is_temporary() -> None:
+    error = classify_turn_error(httpx.ConnectError("no route to host"))
+
+    assert error is not None
+    assert "could not be reached" in str(error)
+
+
+def test_classify_deadline_is_a_timeout() -> None:
+    assert isinstance(classify_turn_error(TimeoutError()), TurnTimeoutError)
+    assert error_class(TimeoutError()) == "timeout"
+
+
+def test_classify_bug_is_not_hidden_as_a_provider_error() -> None:
+    assert classify_turn_error(ValueError("bug")) is None
+
+
+def test_turn_error_for_bug_is_generic_and_leaks_no_internals() -> None:
+    error = turn_error(ValueError("secret internal detail"))
+
+    assert isinstance(error, UnexpectedTurnError)
+    assert "secret internal detail" not in str(error)
 
 
 def test_classify_llm_call_cap_suggests_narrower_question() -> None:

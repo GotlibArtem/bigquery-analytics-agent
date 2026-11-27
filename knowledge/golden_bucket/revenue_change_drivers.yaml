@@ -1,0 +1,40 @@
+id: revenue_change_drivers
+question: Why did revenue drop last quarter compared to the previous one?
+also_asked:
+  - What drove the revenue growth this quarter?
+  - Why did sales change versus the prior period?
+  - Which categories grew or declined the most?
+intent: [revenue trend, period comparison, driver analysis, growth]
+approach: |
+  1. Compare the two periods: revenue, orders, average order value. Revenue = orders x AOV,
+     so say which of the two moved.
+  2. Break the change down by category: absolute change and each category's contribution.
+  3. Break it down by brand the same way.
+  4. Check returns and cancellations: a jump in returned items lowers revenue without
+     fewer orders.
+  Lead with the two or three categories or brands that explain most of the change.
+sql_template: |
+  WITH by_category AS (
+    SELECT p.category,
+           SUM(IF(DATE(oi.created_at) BETWEEN '2026-04-01' AND '2026-06-30', oi.sale_price, 0))
+             AS previous_revenue,
+           SUM(IF(DATE(oi.created_at) BETWEEN '2026-07-01' AND '2026-09-30', oi.sale_price, 0))
+             AS current_revenue
+    FROM order_items oi
+    JOIN products p ON p.id = oi.product_id
+    WHERE oi.status NOT IN ('Cancelled', 'Returned')
+      AND DATE(oi.created_at) BETWEEN '2026-04-01' AND '2026-09-30'
+    GROUP BY p.category
+  )
+  SELECT category,
+         ROUND(previous_revenue, 2) AS previous_revenue,
+         ROUND(current_revenue, 2) AS current_revenue,
+         ROUND(current_revenue - previous_revenue, 2) AS change,
+         ROUND(SAFE_DIVIDE(current_revenue - previous_revenue, previous_revenue) * 100, 2)
+           AS change_pct
+  FROM by_category
+  ORDER BY ABS(current_revenue - previous_revenue) DESC
+  LIMIT 15
+metric_definitions: [revenue, orders, average_order_value]
+provenance: {source: human, author: analytics_team, quality: 0.94}
+schema_version: 1

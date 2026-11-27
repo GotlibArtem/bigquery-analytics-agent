@@ -4,6 +4,8 @@
 class AppError(Exception):
     """Base for all expected, user-explainable errors."""
 
+    trace_id: str = ""  # set by the chat client when the error ended a turn
+
     @property
     def code(self) -> str:
         return type(self).__name__

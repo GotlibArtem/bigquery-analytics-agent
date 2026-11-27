@@ -26,6 +26,8 @@ class AgentMetrics:
     empty_result_rate: float | None = None
     # Quality and safety
     ungrounded_answers: int = 0
+    feedback: dict[str, int] = field(default_factory=dict)  # good / bad, from the user
+    answers_with_playbooks: int = 0  # analyst runs that retrieved Golden Bucket Trios
     guard_rejections: dict[str, int] = field(default_factory=dict)
     pii_redactions: int = 0
     confirmations: dict[str, int] = field(default_factory=dict)
@@ -48,6 +50,7 @@ def compute_metrics(path: Path) -> AgentMetrics:
     errors: Counter[str] = Counter()
     rejections: Counter[str] = Counter()
     confirmations: Counter[str] = Counter()
+    feedback: Counter[str] = Counter()
     latencies: list[float] = []
     tool_calls: list[int] = []
     tokens = 0
@@ -65,6 +68,10 @@ def compute_metrics(path: Path) -> AgentMetrics:
                 metrics.pii_redactions += int(span["attributes"].get("pii_redactions") or 0)
             elif span["name"] == "grounding_check" and span["status"] == "error":
                 metrics.ungrounded_answers += 1
+            elif span["name"] == "feedback":
+                feedback[span["attributes"].get("rating") or "unknown"] += 1
+            elif span["name"] == "golden_bucket":
+                metrics.answers_with_playbooks += 1
         # ADK resumes a confirmed tool call in the same invocation, so one trace can hold
         # the question turn and the confirmation turn.
         turns = [s for s in spans if s["name"] == "turn"]
@@ -121,6 +128,7 @@ def compute_metrics(path: Path) -> AgentMetrics:
     metrics.sql_recovery_rate = ratio(recovered, had_failure)
     metrics.empty_result_rate = ratio(bq_empty, bq_ok)
     metrics.guard_rejections = dict(rejections)
+    metrics.feedback = dict(feedback)
     # Every confirmation turn answers one request; unanswered ones show as abandoned turns.
     metrics.confirmations = {
         "answered": confirmations["approved"] + confirmations["rejected"],

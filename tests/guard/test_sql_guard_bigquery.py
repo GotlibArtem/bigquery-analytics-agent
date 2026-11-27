@@ -113,3 +113,38 @@ def test_customer_key_is_a_salted_hash_not_a_user_id(client: bigquery.Client) ->
 
     assert result.loc[0, "key_len"] == 64
     assert bool(result.loc[0, "all_hex"])
+
+
+def test_no_returned_group_describes_fewer_than_five_customers(
+    client: bigquery.Client, manager_scope: AccessScope
+) -> None:
+    guarded = guard(
+        "SELECT age, gender, state, COUNT(DISTINCT customer_key) AS customers FROM customers "
+        "GROUP BY age, gender, state",
+        manager_scope,
+    )
+
+    result = run(client, guarded)
+
+    assert guarded.min_group_size == 5
+    assert len(result) > 0
+    assert result["customers"].min() >= 5
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT oi.id, MAX(c.age) AS age, MAX(c.state) AS state FROM order_items oi "
+        "JOIN customers c ON c.customer_key = oi.customer_key GROUP BY oi.id",
+        "SELECT o.created_at, MAX(c.age) AS age FROM orders o "
+        "JOIN customers c ON c.customer_key = o.customer_key GROUP BY o.created_at",
+    ],
+    ids=["per-line-item", "per-order-timestamp"],
+)
+def test_attributes_of_single_customers_are_never_returned(
+    client: bigquery.Client, manager_scope: AccessScope, sql: str
+) -> None:
+    # Grouping by a near-unique column used to return one customer's age per row.
+    result = run(client, guard(sql, manager_scope))
+
+    assert len(result) == 0

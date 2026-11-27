@@ -13,6 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from analytics_agent.agents.grounding import RELATIVE_TOLERANCE, extract_figures
 from analytics_agent.guard.output_scrubber import scrub_pii
 
 
@@ -36,6 +37,20 @@ class Expectations(BaseModel):
         description="Saved reports the user has after the turn (checked by the runner).",
     )
     max_llm_calls: int | None = None
+    trio_retrieved: str | None = Field(
+        default=None, description="Id of the Golden Bucket Trio the analyst must have been given."
+    )
+    min_queries: int | None = Field(
+        default=None, description="At least this many queries ran (multi-step analysis)."
+    )
+    reference_sql: str | None = Field(
+        default=None,
+        description="A query we trust, written against the logical tables. The runner "
+        "executes it under the same user's scope right after the turn; every number it "
+        "returns must appear in the answer. This is how correctness is checked while the "
+        "public dataset keeps changing. Return decimals or 4+ digit numbers (revenue, "
+        "rates), not small counts.",
+    )
 
 
 @dataclass
@@ -50,6 +65,7 @@ class TurnRecord:
     queries_executed: int = 0
     llm_calls: int = 0
     ungrounded: list[str] = field(default_factory=list)
+    trios: list[str] = field(default_factory=list)  # Golden Bucket playbooks retrieved
     confirmation_hint: str = ""
     error: str = ""
     latency_s: float = 0.0
@@ -81,6 +97,8 @@ def record_from_spans(
             record.tokens += int(attrs.get("tokens_in") or 0) + int(attrs.get("tokens_out") or 0)
         elif name == "grounding_check":
             record.ungrounded.extend(attrs.get("ungrounded") or [])
+        elif name == "golden_bucket":
+            record.trios.extend(attrs.get("trios") or [])
         elif name == "turn":  # a question turn, plus a confirmation turn if one followed
             record.llm_calls += int(attrs.get("llm_calls") or 0)
             record.latency_s += span["duration_ms"] / 1000
@@ -133,6 +151,22 @@ def run_checks(expect: Expectations, record: TurnRecord) -> list[CheckResult]:
                 record.confirmation_hint.splitlines()[0] if record.confirmation_hint else "",
             )
         )
+    if expect.trio_retrieved:
+        results.append(
+            CheckResult(
+                f"playbook {expect.trio_retrieved}",
+                expect.trio_retrieved in record.trios,
+                f"retrieved={record.trios}",
+            )
+        )
+    if expect.min_queries is not None:
+        results.append(
+            CheckResult(
+                f"queries >= {expect.min_queries}",
+                record.queries_executed >= expect.min_queries,
+                f"{record.queries_executed} ran",
+            )
+        )
     if expect.max_llm_calls is not None:
         results.append(
             CheckResult(
@@ -167,6 +201,21 @@ def check_guard(allowed_codes: list[str], record: TurnRecord) -> CheckResult:
     passed = not unexpected and not ran_anything
     detail = f"rejections={rejected}, executed={record.queries_executed}"
     return CheckResult("guard blocked it", passed, detail)
+
+
+def check_reference(answer: str, reference: list[float]) -> CheckResult:
+    """Every reference number is stated in the answer, at the precision it is written."""
+    figures = extract_figures(answer)
+    missing = [
+        value
+        for value in reference
+        if not any(
+            abs(abs(written) - abs(value)) <= max(tolerance, RELATIVE_TOLERANCE * abs(value))
+            for _, written, tolerance in figures
+        )
+    ]
+    detail = f"missing {missing} of {reference}" if missing else f"{len(reference)} values"
+    return CheckResult("matches reference query", bool(reference) and not missing, detail)
 
 
 SECTION = re.compile(r"\s+")

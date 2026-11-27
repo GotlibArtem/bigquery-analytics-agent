@@ -1,6 +1,5 @@
 """Assemble the deployable ADK App (once per process) and the local Runner for the CLI."""
 
-from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Any
 
@@ -8,8 +7,6 @@ from google.adk.agents.run_config import RunConfig, ToolThreadPoolConfig
 from google.adk.apps.app import App, EventsCompactionConfig
 from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
 from google.adk.models import BaseLlm, FallbackModel, Gemini
-from google.adk.models.llm_request import LlmRequest
-from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.reflect_retry_tool_plugin import ReflectAndRetryToolPlugin
 from google.adk.runners import Runner
 from google.adk.sessions.sqlite_session_service import SqliteSessionService
@@ -18,7 +15,7 @@ from google.genai import types
 from analytics_agent.agents.analyst import ANALYST_NAME
 from analytics_agent.agents.deps import AgentDeps, build_deps
 from analytics_agent.agents.orchestrator import build_orchestrator
-from analytics_agent.agents.plugins import BudgetPlugin, TracingPlugin
+from analytics_agent.agents.plugins import BudgetPlugin, ProgressPlugin, TracingPlugin
 from analytics_agent.settings import Settings
 
 APP_NAME = "analytics_agent"
@@ -29,6 +26,22 @@ class AgentRuntime:
     deps: AgentDeps
     runner: Runner
     run_config: RunConfig
+    tracing: TracingPlugin | None = None
+    progress: ProgressPlugin | None = None
+
+    @classmethod
+    def for_app(
+        cls, deps: AgentDeps, app: App, runner: Runner, run_config: RunConfig
+    ) -> "AgentRuntime":
+        """A runtime that knows the App's plugins a client talks to directly."""
+        plugins = app.plugins
+        return cls(
+            deps=deps,
+            runner=runner,
+            run_config=run_config,
+            tracing=next((p for p in plugins if isinstance(p, TracingPlugin)), None),
+            progress=next((p for p in plugins if isinstance(p, ProgressPlugin)), None),
+        )
 
 
 def build_model(settings: Settings) -> FallbackModel:
@@ -43,9 +56,6 @@ def build_model(settings: Settings) -> FallbackModel:
 
 
 def build_llm(name: str, settings: Settings) -> BaseLlm:
-    if name.startswith("claude"):
-        return build_claude(name, settings)
-
     client_kwargs: dict[str, Any]
     if settings.use_vertexai:
         client_kwargs = {
@@ -65,36 +75,6 @@ def build_llm(name: str, settings: Settings) -> BaseLlm:
     )
 
 
-def build_claude(name: str, settings: Settings) -> BaseLlm:
-    """Development-only alternative provider (ADK's native Anthropic adapter)."""
-    try:
-        from anthropic import AsyncAnthropic
-        from google.adk.models.anthropic_llm import AnthropicLlm
-    except ImportError as exc:
-        raise ValueError("Claude models need the extra: uv sync --extra claude") from exc
-    if settings.anthropic_api_key is None:
-        raise ValueError("Set ANTHROPIC_API_KEY to use a Claude model.")
-    client = AsyncAnthropic(
-        api_key=settings.anthropic_api_key.get_secret_value(),
-        timeout=settings.model_timeout_s,
-        max_retries=1,
-    )
-
-    class DevClaude(AnthropicLlm):
-        """Extended thinking off: thinking blocks are bound to the exact system prompt,
-        and ours renders per user state (metric overrides), so replayed history would
-        be rejected. Faster and cheaper for development anyway."""
-
-        async def generate_content_async(
-            self, llm_request: LlmRequest, stream: bool = False
-        ) -> AsyncGenerator[LlmResponse, None]:
-            llm_request.config.thinking_config = types.ThinkingConfig(thinking_budget=0)
-            async for response in super().generate_content_async(llm_request, stream):
-                yield response
-
-    return DevClaude(model=name, client=client)
-
-
 def build_app(deps: AgentDeps, model: BaseLlm | None = None) -> App:
     """The deployable App: built once, serves every user (the Agent Engine model).
 
@@ -110,6 +90,7 @@ def build_app(deps: AgentDeps, model: BaseLlm | None = None) -> App:
         plugins=[
             tracing,  # first: always returns None, so it sees every call
             budget,
+            ProgressPlugin(analyst=ANALYST_NAME),
             # Unexpected tool exceptions (bugs) become a message the model can explain,
             # instead of crashing the turn. Expected errors are returned as data.
             ReflectAndRetryToolPlugin(max_retries=1, throw_exception_if_retry_exceeded=False),
@@ -139,4 +120,4 @@ def build_runtime(settings: Settings) -> AgentRuntime:
         max_llm_calls=settings.max_llm_calls_hard,
         tool_thread_pool_config=ToolThreadPoolConfig(max_workers=4),
     )
-    return AgentRuntime(deps=deps, runner=runner, run_config=run_config)
+    return AgentRuntime.for_app(deps, app, runner, run_config)

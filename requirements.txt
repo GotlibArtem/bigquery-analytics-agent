@@ -41,8 +41,6 @@ cryptography==50.0.2
     #   google-adk
     #   google-auth
     #   joserfc
-db-dtypes==1.9.0
-    # via analytics-agent
 distro==1.9.0
     # via google-genai
 fastapi==0.165.0
@@ -108,10 +106,6 @@ markdown-it-py==4.3.0
     # via rich
 mdurl==0.1.2
     # via markdown-it-py
-numpy==2.5.5
-    # via
-    #   db-dtypes
-    #   pandas
 opentelemetry-api==1.45.2
     # via
     #   fastapi
@@ -125,13 +119,8 @@ opentelemetry-semantic-conventions==0.66b2
     # via opentelemetry-sdk
 packaging==26.3
     # via
-    #   db-dtypes
     #   google-adk
     #   google-cloud-bigquery
-pandas==3.1.1
-    # via
-    #   analytics-agent
-    #   db-dtypes
 proto-plus==1.29.0
     # via google-api-core
 protobuf==7.36.2
@@ -140,8 +129,6 @@ protobuf==7.36.2
     #   googleapis-common-protos
     #   grpcio-status
     #   proto-plus
-pyarrow==26.0.1
-    # via db-dtypes
 pyasn1==0.6.5
     # via pyasn1-modules
 pyasn1-modules==0.4.2
@@ -163,9 +150,7 @@ pydantic-settings==2.16.3
 pygments==2.21.0
     # via rich
 python-dateutil==2.9.0.post0
-    # via
-    #   google-cloud-bigquery
-    #   pandas
+    # via google-cloud-bigquery
 python-dotenv==1.2.4
     # via
     #   google-adk
@@ -235,8 +220,6 @@ typing-inspection==0.4.5
     #   fastapi
     #   pydantic
     #   pydantic-settings
-tzdata==2026.6 ; sys_platform == 'emscripten' or sys_platform == 'win32'
-    # via pandas
 urllib3==2.8.0
     # via requests
 uvicorn==0.54.0

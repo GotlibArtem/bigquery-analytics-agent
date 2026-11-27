@@ -1,7 +1,7 @@
 """Per-turn budgets: LLM calls, tool calls and SQL self-corrections.
 
 Bounded autonomy: a confused agent must stop and explain instead of looping, burning
-quota (the free tier is counted in requests per day) and the user's patience.
+model requests and the user's patience.
 LLM calls are the scarce resource, so once their budget is spent every further tool call
 is refused and the model has to answer with what it has.
 """

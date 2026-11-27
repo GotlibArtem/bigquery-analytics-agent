@@ -5,6 +5,10 @@ class InvalidReportError(AppError):
     """The report payload is invalid (e.g. empty title)."""
 
 
+class ReportNotFoundError(AppError):
+    """No such report, deleted, or owned by someone else (indistinguishable on purpose)."""
+
+
 class NothingToDeleteError(AppError):
     """No reports owned by the user match the criteria."""
 

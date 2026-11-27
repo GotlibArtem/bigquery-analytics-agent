@@ -7,6 +7,7 @@ which is how a sub-agent's calls are attributed to the user's turn.
 """
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from google.adk.agents.callback_context import CallbackContext
@@ -23,6 +24,8 @@ from analytics_agent.agents.state import root_invocation_id
 from analytics_agent.observability.tracing import Span, Tracer, redact
 from analytics_agent.resilience.budget import TurnBudget
 from analytics_agent.settings import Settings
+
+MAX_ERROR_TEXT = 500
 
 
 def is_root(ctx: InvocationContext) -> bool:
@@ -146,20 +149,32 @@ class TracingPlugin(BasePlugin):
     async def on_run_error_callback(
         self, *, invocation_context: InvocationContext, error: Exception
     ) -> None:
-        self.end_turn(invocation_context, "error", error_class=error_class(error))
+        self.end_turn(invocation_context, "error", **describe_error(error))
 
     def end_turn(self, ctx: InvocationContext, status: str, **attributes: Any) -> None:
         if not is_root(ctx):
             self.nested_parent.pop(ctx.invocation_id, None)
             return
-        turn = self.turns.pop(ctx.invocation_id, None)
+        self.close_turn(ctx.invocation_id, status, **attributes)
+
+    def close_turn(self, trace_id: str, status: str, **attributes: Any) -> None:
+        turn = self.turns.pop(trace_id, None)
         if turn is None:
             return
-        self.flush_open_spans(ctx.invocation_id)
-        self.unclaimed_analyst_spans.pop(ctx.invocation_id, None)
-        budget = self.budget.budgets.get(ctx.invocation_id)
+        self.flush_open_spans(trace_id)
+        self.unclaimed_analyst_spans.pop(trace_id, None)
+        budget = self.budget.budgets.get(trace_id)
         counters = budget.snapshot() if budget else {}
         self.tracer.finish(turn, status, **counters, **attributes)
+
+    def abort_turn(self, trace_id: str, error: BaseException) -> None:
+        """Close a turn the runner never finished (deadline, cancellation).
+
+        ADK's run callbacks do not fire when the run is cancelled from outside; without
+        this the turn would be missing from the trace and from the metrics.
+        """
+        self.close_turn(trace_id, "error", **describe_error(error))
+        self.budget.budgets.pop(trace_id, None)
 
     # --- Model ---------------------------------------------------------------------
 
@@ -205,7 +220,13 @@ class TracingPlugin(BasePlugin):
         ctx = callback_context._invocation_context
         span = self.model_spans.pop((ctx.invocation_id, callback_context.agent_name), None)
         if span is not None:
-            self.tracer.finish(span, "error", error_class="llm_error", error=type(error).__name__)
+            self.tracer.finish(
+                span,
+                "error",
+                error_class="llm_error",
+                error=type(error).__name__,
+                error_message=redact(str(error))[:MAX_ERROR_TEXT],
+            )
         return None
 
     # --- Tools ---------------------------------------------------------------------
@@ -236,7 +257,9 @@ class TracingPlugin(BasePlugin):
     ) -> dict[str, Any] | None:
         failed = isinstance(result, dict) and result.get("status") == "error"
         code = result.get("code") if isinstance(result, dict) else None
-        self.finish_tool(tool_context, "error" if failed else "ok", code)
+        # What the analyst concluded is the link between the SQL and the final answer.
+        summary = analyst_summary(result) if tool.name == self.analyst else {}
+        self.finish_tool(tool_context, "error" if failed else "ok", code, **summary)
         return None
 
     async def on_tool_error_callback(
@@ -247,13 +270,20 @@ class TracingPlugin(BasePlugin):
         tool_context: ToolContext,
         error: Exception,
     ) -> dict[str, Any] | None:
-        self.finish_tool(tool_context, "error", type(error).__name__)
+        self.finish_tool(
+            tool_context,
+            "error",
+            type(error).__name__,
+            error_message=redact(str(error))[:MAX_ERROR_TEXT],
+        )
         return None
 
-    def finish_tool(self, tool_context: ToolContext, status: str, code: Any) -> None:
+    def finish_tool(
+        self, tool_context: ToolContext, status: str, code: Any, **attributes: Any
+    ) -> None:
         span = self.tracer.open_tool_spans.pop(tool_context.function_call_id or "", None)
         if span is not None:
-            self.tracer.finish(span, status, code=code)
+            self.tracer.finish(span, status, code=code, **attributes)
 
     def flush_open_spans(self, trace_id: str) -> None:
         """Close this turn's spans whose end callback never fired (short-circuited calls)."""
@@ -265,6 +295,101 @@ class TracingPlugin(BasePlugin):
             if span.trace_id == trace_id:
                 self.model_spans.pop(model_key)
                 self.tracer.finish(span, "error", code="unfinished")
+
+
+def describe_error(error: BaseException) -> dict[str, Any]:
+    """Why a turn failed: the class for metrics, the type and message for debugging."""
+    return {
+        "error_class": error_class(error),
+        "error": type(error).__name__,
+        "error_message": redact(str(error))[:MAX_ERROR_TEXT],
+    }
+
+
+def analyst_summary(result: Any) -> dict[str, Any]:
+    """Status, finding and caveats of an AnalysisResult (never its table or rows)."""
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except json.JSONDecodeError:
+            return {}
+    if isinstance(result, dict) and isinstance(result.get("result"), dict | str):
+        return analyst_summary(result["result"])
+    if not isinstance(result, dict) or "finding" not in result:
+        return {}
+    return {
+        "analyst_status": result.get("status"),
+        "finding": redact(str(result.get("finding") or "")),
+        "findings": [redact(str(item)) for item in result.get("findings") or []],
+        "caveats": [redact(str(item)) for item in result.get("caveats") or []],
+    }
+
+
+class ProgressPlugin(BasePlugin):
+    """Tells a client what the agent is doing while a turn runs (both agents).
+
+    The CLI shows it in place of a silent spinner; behind the gateway the same events
+    become the SSE progress stream. Listeners are keyed by session, so concurrent
+    sessions on one App do not see each other's progress.
+    """
+
+    def __init__(self, analyst: str) -> None:
+        super().__init__(name="progress")
+        self.analyst = analyst
+        self.listeners: dict[str, Callable[[str], None]] = {}
+        self.sessions: dict[str, str] = {}  # root invocation id -> session id
+
+    def subscribe(self, session_id: str, listener: Callable[[str], None]) -> None:
+        self.listeners[session_id] = listener
+
+    def unsubscribe(self, session_id: str) -> None:
+        self.listeners.pop(session_id, None)
+
+    async def before_run_callback(
+        self, *, invocation_context: InvocationContext
+    ) -> types.Content | None:
+        if is_root(invocation_context):
+            self.sessions[invocation_context.invocation_id] = invocation_context.session.id
+        return None
+
+    async def after_run_callback(self, *, invocation_context: InvocationContext) -> None:
+        if is_root(invocation_context):
+            self.sessions.pop(invocation_context.invocation_id, None)
+
+    async def before_tool_callback(
+        self, *, tool: BaseTool, tool_args: dict[str, Any], tool_context: ToolContext
+    ) -> dict[str, Any] | None:
+        root = root_invocation_id(tool_context._invocation_context)
+        listener = self.listeners.get(self.sessions.get(root, ""))
+        message = progress_message(tool.name, tool_args, self.analyst)
+        if listener is not None and message:
+            listener(message)
+        return None
+
+
+PROGRESS_MESSAGES = {
+    "describe_dataset": "Reading the data catalogue…",
+    "set_metric_definition": "Saving your definition…",
+    "set_preference": "Saving your preference…",
+    "save_report": "Saving the report…",
+    "find_reports": "Looking through your reports…",
+    "get_report": "Opening the report…",
+    "delete_reports": "Finding the reports to delete…",
+}
+MAX_PROGRESS_DETAIL = 70
+
+
+def progress_message(tool_name: str, args: dict[str, Any], analyst: str) -> str:
+    if tool_name == analyst:
+        return f"Analysing: {shorten(str(args.get('question') or 'the data'))}"
+    if tool_name == "run_query":
+        return f"Querying BigQuery: {shorten(str(args.get('purpose') or 'running SQL'))}"
+    return PROGRESS_MESSAGES.get(tool_name, "")
+
+
+def shorten(text: str) -> str:
+    flat = " ".join(redact(text).split())
+    return flat if len(flat) <= MAX_PROGRESS_DETAIL else flat[: MAX_PROGRESS_DETAIL - 1] + "…"
 
 
 def describe_message(message: types.Content) -> dict[str, Any]:

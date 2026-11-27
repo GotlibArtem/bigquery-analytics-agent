@@ -20,11 +20,11 @@ The prompt is never a security boundary.
 | LLM | Gemini on Vertex AI (Flash / Flash-Lite / Pro tiers) | Gemini Flash-Lite via AI Studio key; Vertex AI by config |
 | Data | BigQuery authorized views + row access policies | BigQuery public dataset + SQL guard rewrite |
 | App state | Firestore (reports, preferences, prompt registry, Trio vectors) | SQLite |
-| Golden Bucket | GCS + Firestore vector search + promotion pipeline | Design only |
-| Observability | OpenTelemetry → Cloud Trace, ADK BigQuery Agent Analytics, Cloud Monitoring | OTel-style spans → JSONL + `/trace` and `/metrics` CLI commands |
-| Quality | Eval suite in CI, canary releases, online judging | Unit and runner tests, plus behavioural evals against the real model (§6.6) |
+| Golden Bucket | GCS + Firestore vector search + promotion pipeline | 7 Trios in YAML, lexical retrieval, given to both agents as playbooks |
+| Observability | OpenTelemetry → Cloud Trace, ADK BigQuery Agent Analytics, Cloud Monitoring | OTel-style spans → JSONL + `/trace` and `/metrics` CLI commands, structured log |
+| Quality | Eval suite in CI, canary releases, online judging | Unit, runner and BigQuery tests, plus behavioural evals against the real model with reference-query checks (§6.6) |
 
-The prototype implements **Safety & PII, High-Stakes Oversight, Resilience and Observability** (as agreed with the client), plus the core chat and report capabilities, per-user metric overrides and a behavioural eval suite. The Golden Bucket (§6.1), user preferences beyond metric overrides (§6.4), the full QA pipeline (§6.6) and persona management (§6.8) are design-only. Each requirement section below ends with an explicit **In the prototype** line.
+The prototype implements **Safety & PII, High-Stakes Oversight, Resilience and Observability** in full (as agreed with the client), plus the core chat and report capabilities and a behavioural eval suite. The other four requirements each have a small working version, so the design can be tried and not only read: a Golden Bucket of analyst Trios with retrieval (§6.1), per-user metric definitions and presentation preferences (§6.4), reference-query checks in the evals (§6.6) and a persona file that takes effect without a restart (§6.8). Their production machinery (the promotion pipeline, learning from behaviour, the LLM judge, the prompt registry and admin form) is design-only. Each requirement section below ends with an explicit **In the prototype** line.
 
 The prototype keeps the production shape: one ADK `App` built once per process, identity taken from the invocation, and per-session and per-user data in ADK session state. The CLI is a thin client, the role a Slack or web adapter plays behind the gateway.
 
@@ -32,7 +32,7 @@ The prototype keeps the production shape: one ADK `App` built once per process, 
 
 Confirmed with the client (see [client-clarifications.md](client-clarifications.md)):
 - Access is scoped by **brand**: each manager owns one or more brands, and the CEO sees everything. Customer and order data are visible only through purchases of in-scope products.
-- Metric defaults: revenue excludes cancelled and returned items; churn means no purchase in 90 days; quarters are calendar quarters in UTC. The definition used is stated in every answer, and users can override it.
+- Metric defaults: revenue excludes cancelled and returned items; churn means no purchase in 90 days (a customer churns on the day the 90 days are up, §6.9); quarters are calendar quarters in UTC. The definition used is stated in every answer, and users can override it.
 - "Client X" in delete requests means any entity named in a report, e.g. a brand or category.
 
 Our own assumptions:
@@ -188,7 +188,7 @@ sequenceDiagram
   OG-->>U: answer in preferred format
 ```
 
-Multi-step questions ("why did churn spike?") run as several `data_analyst` calls: metric trend → segment breakdown → driver analysis → comparison. The orchestrator plans them, and every step goes through the same guard. Knowledge retrieval (Trios) is production-only; in the prototype the analyst gets the schema, data range, brand scope and metric definitions in its instruction.
+"Why" questions ("why did churn spike?") run as one **investigation**: the orchestrator sends a single request with `kind=investigation`, and the analyst runs up to four queries inside that call: it sizes the gap, then breaks it down along the dimensions most likely to explain it (product mix, customer mix, returns, timing). Keeping the queries inside one analyst call costs one LLM call per query instead of three (§5.2). Reports request two or three analyses together, in one orchestrator step. Every query goes through the same guard. The analyst's instruction carries the schema, data range, brand scope, metric definitions and the retrieved Trios; in the prototype retrieval is lexical over YAML files, in production vector search over Firestore (§6.1).
 
 ---
 
@@ -200,11 +200,11 @@ Multi-step questions ("why did churn spike?") run as several `data_analyst` call
 | Access map (user → brands) | Firestore `access/{user_id}` (synced from IdP groups) | `config/users.yaml` | CEO role = all brands |
 | Saved reports | Firestore `reports/{id}`: owner_id, session_id, title, body, entities[], created_at, deleted_at | SQLite `reports` | Soft delete, purged after 30 days. Audit log is append-only |
 | Sessions / conversation | Agent Engine `VertexAiSessionService` | ADK `SqliteSessionService` (sessions can be resumed) | Compacted summaries for long sessions. Session state also holds the queries run, which `save_report` and the grounding check read |
-| User preferences | Firestore `preferences/{user_id}` + Memory Bank | Metric overrides only, in ADK `user:` state | User can view and reset |
-| Golden Trios | GCS (raw) → Firestore (indexed + embeddings) | (design only) | Versioned, tagged with schema version |
-| Prompt registry | Firestore `prompts/{name}/versions/{n}` | Prompt constants in the repo | Draft / published / archived |
+| User preferences | Firestore `preferences/{user_id}` + Memory Bank | Metric overrides and presentation preferences (format, depth), in ADK `user:` state | User can view and reset |
+| Golden Trios | GCS (raw) → Firestore (indexed + embeddings) | YAML files in `knowledge/golden_bucket/`, TF-IDF index in memory | Versioned, tagged with schema version |
+| Prompt registry | Firestore `prompts/{name}/versions/{n}` | Core prompts in the repo; persona in `config/persona.md`, re-read on change | Draft / published / archived |
 | Metric definitions | Firestore / semantic layer | `config/metrics.yaml` | Stated in every answer (client requirement) |
-| Traces & events | Cloud Trace + BigQuery `agent_events` | `logs/traces.jsonl` | Content redacted; raw payloads restricted, 30-day TTL |
+| Traces & events | Cloud Trace + BigQuery `agent_events` | `logs/traces.jsonl`, `logs/agent.log` | Content redacted; raw payloads restricted, 30-day TTL |
 
 **Secure views** (what the agent can query, logical names):
 
@@ -215,7 +215,7 @@ Multi-step questions ("why did churn spike?") run as several `data_analyst` call
 | `orders` | order_id, customer_key, status, created/shipped/delivered/returned_at | `num_of_item` removed (it counts out-of-scope items too); `gender` removed (duplicates `customers.gender`) |
 | `customers` | customer_key, age, gender, state, country, traffic_source, signup_month | first/last name, email, street, postal code, city, lat/long, geom removed; `created_at` truncated to `signup_month` (an exact timestamp is a quasi-identifier) |
 
-City and postal code are removed on purpose. **73% of cities have fewer than 10 customers and 1,255 cities have exactly one**, so city-level aggregates re-identify people. The guard also refuses results that list individual customers (§6.2). Production additionally applies a BigQuery **aggregation threshold policy** (k ≥ 10 distinct customers per group) on the customer views.
+City and postal code are removed on purpose. **73% of cities have fewer than 10 customers and 1,255 cities have exactly one**, so city-level aggregates re-identify people. The guard also refuses results that list individual customers and adds a minimum group size to every aggregate about people: a group that describes fewer than k customers (5 in the prototype's configuration) is left out of the result (§6.2). Production applies the same rule in the engine as well, as a BigQuery **aggregation threshold policy** on the customer views.
 
 ---
 
@@ -225,10 +225,10 @@ City and postal code are removed on purpose. **73% of cities have fewer than 10 
 
 | Agent | Model | Tools | Notes |
 |---|---|---|---|
-| **Orchestrator** | Gemini Flash tier (prototype default: Flash-Lite, §7.2) | `data_analyst` (the Data Analyst as an `AgentTool`), `describe_dataset`, `set_metric_definition`, `save_report`, `find_reports`, `delete_reports`; production adds `remember_preference` and MCP tools | Owns the conversation; plans multi-step analysis; writes reports |
-| **Data Analyst** | Same tier | `run_query` (through the SQL Guard); production adds `search_trios` | Receives a typed `AnalysisRequest`, returns a typed `AnalysisResult`. The schema, data range, brand scope and metric definitions are in its instruction, so it writes the final SQL without exploratory calls |
+| **Orchestrator** | Gemini Flash tier (prototype default: Flash-Lite, §7.2) | `data_analyst` (the Data Analyst as an `AgentTool`), `describe_dataset`, `set_metric_definition`, `set_preference`, `save_report`, `find_reports`, `get_report`, `delete_reports`; production adds MCP tools | Owns the conversation; plans multi-step analysis; writes reports |
+| **Data Analyst** | Same tier | `run_query` (through the SQL Guard) | Receives a typed `AnalysisRequest`, returns a typed `AnalysisResult`. The schema, data range, brand scope, metric definitions and the retrieved Trios are in its instruction, so it writes the final SQL without exploratory calls |
 
-**Typed hand-off.** The orchestrator calls the analyst with `AnalysisRequest {question, metrics, date_from, date_to, group_by}` and gets back `AnalysisResult {status, finding, table_markdown, metrics_used, caveats, sql}`. ADK applies the output schema to the analyst's final answer only, so tools stay available during its loop. The typed result is what lets code act on the answer: `metrics_used` drives the "Definitions used" footer, and the query results recorded in session state drive the grounding check (§6.6).
+**Typed hand-off.** The orchestrator calls the analyst with `AnalysisRequest {question, kind, metrics, date_from, date_to, group_by}`, where `kind` is `lookup` or `investigation`, and gets back `AnalysisResult {status, finding, findings, table_markdown, metrics_used, caveats, sql}` (`findings` holds what each breakdown of an investigation showed). ADK applies the output schema to the analyst's final answer only, so tools stay available during its loop. The typed result is what lets code act on the answer: `metrics_used` drives the "Definitions used" footer, and the query results recorded in session state drive the grounding check (§6.6).
 
 **One app, many users.** The agent tree is built once per process, the way Agent Engine deploys it. Nothing in it is per-user:
 
@@ -237,7 +237,7 @@ City and postal code are removed on purpose. **73% of cities have fewer than 10 
 | Identity | The invocation's `user_id`, set by the gateway | Never an LLM argument, never model-writable state |
 | Brand scope | Looked up by `user_id` in the access map (cached) | A tool cannot be talked into another scope |
 | Queries run in the session | ADK session state, one key per query | `save_report` tags reports from the SQL that actually ran; the grounding check compares figures against it. One key per call because parallel tool calls each write their own state delta: a shared list lost entries when two analyst calls ran in one step |
-| Metric overrides | ADK `user:` state | The client wants a user's definitions to persist across sessions |
+| Metric overrides, presentation preferences | ADK `user:` state | The client wants a user's definitions and preferences to persist across sessions |
 | Budgets, trace spans | Plugin state keyed by the root invocation id | Safe under concurrent sessions and parallel tool calls |
 
 ### 5.2 Why two agents
@@ -252,17 +252,19 @@ Other splits we considered and rejected:
 
 | Candidate agent | Why not |
 |---|---|
-| Router / intent classifier | An extra LLM call per turn for a decision the orchestrator already makes; also costly under free-tier rate limits |
+| Router / intent classifier | An extra LLM call per turn for a decision the orchestrator already makes |
 | Report writer | The orchestrator already holds all the context a report needs; a hand-off would only duplicate it |
 | Critic / verifier | A second LLM opinion adds cost and latency without a reliable gain. The cheap deterministic checks (grounding, definitions footer) cover the most damaging errors. A critic is a production option for long quarterly reports, checked against the eval suite (§6.6) |
 | Visualization agent | Charts are a deterministic rendering task: a tool, not an agent (§7.4) |
 
-**Trade-off: LLM calls.** A typical analytics question costs **4 LLM calls** (measured): the orchestrator dispatches, the analyst writes SQL, the analyst returns its result, the orchestrator answers. A single agent would need 2. We accept the two extra calls for isolation, and bound the rest:
+**Trade-off: LLM calls.** A lookup costs **4 LLM calls** (measured): the orchestrator dispatches, the analyst writes SQL, the analyst returns its result, the orchestrator answers. A single agent would need 2. We accept the two extra calls for isolation, and bound the rest:
 - the first version needed 6 calls; putting the schema and data range into the analyst's instruction removed a schema call and exploratory queries;
 - refusals and schema questions take 1–2 calls and never reach the analyst;
-- a turn is capped at 8 LLM calls across both agents (§6.5).
+- a "why" question is one analyst call with up to four queries: 7 LLM calls. Four separate analyst calls would cost 13. The first version answered "why" with a single comparison table; the investigation mode came out of testing the assignment's own example questions (§6.6);
+- a report requests its two or three analyses in one orchestrator step: 6 to 8 calls;
+- a turn is capped at 12 LLM calls across both agents, 16 as a hard stop (§6.5).
 
-A single-agent fast path for simple lookups is a possible optimization if latency or quota becomes the constraint; it was not built.
+A single-agent fast path for simple lookups is a possible optimization if latency becomes the constraint; it was not built.
 
 **Why `AgentTool` and not a single-turn sub-agent.** ADK 2.15 recommends `mode='single_turn'` sub-agents, which run inline in the parent's session. Here the separate, discarded nested session is the point: it is what keeps failed SQL and raw rows out of the conversation history. Only the typed result and the state the tools record cross the boundary.
 
@@ -282,7 +284,7 @@ A single-agent fast path for simple lookups is a possible optimization if latenc
 
 ## 6. How each requirement is addressed
 
-### 6.1 Hybrid Intelligence: Golden Bucket *(design; optional in prototype)*
+### 6.1 Hybrid Intelligence: Golden Bucket *(design; lightweight version in the prototype)*
 
 **Trio format** (YAML, stored in GCS):
 
@@ -333,7 +335,16 @@ flowchart LR
 - **Self-cleaning.** Each Trio carries usage statistics. Trios whose retrieval correlates with 👎 or failed SQL are demoted. A schema change triggers re-validation.
 - **Human-authored Trios** (from the analytics team) skip the judge but go through the same validation.
 
-**In the prototype:** not implemented. The client confirmed the Golden Bucket is optional for the prototype, and the time went into the four required areas and the evals. The integration point exists: the analyst's instruction is assembled per call, which is where retrieved Trios would be injected.
+**In the prototype** (a lightweight version; the client said it was welcome but optional):
+- seven human-authored Trios in `knowledge/golden_bucket/*.yaml` in the format above, covering the assignment's example questions: a spend gap between two segments, a churn change, revenue drivers, product comparison, top customers, return rates, a quarterly report;
+- retrieval is lexical (TF-IDF cosine over the question, its paraphrases and intent tags), which needs no embedding calls. It returns at most two Trios above a similarity threshold, and nothing for an unrelated request;
+- both agents use them. The **orchestrator** gets the approach, to decide which analyses to request; the **analyst** gets the approach and the SQL pattern. Each searches with what it was asked: the user's message, and the analysis request derived from it;
+- the leakage rule is enforced: SQL patterns contain no brand names (a test checks every Trio), and an excerpt marked `contains_scoped_facts` is never put into a prompt;
+- every Trio's SQL is run through the SQL Guard in a unit test, for a restricted and an unrestricted scope: a playbook the guard would reject teaches the analyst to write rejected SQL;
+- each retrieval is traced (`golden_bucket` span with Trio ids and scores), `/metrics` counts analyst runs that used a playbook, and the evals check that the right Trio was retrieved for the example questions;
+- `/good` and `/bad` in the CLI record feedback against the turn's trace: the signal the promotion pipeline starts from.
+
+The promotion pipeline, embeddings, usage statistics and demotion are design-only. The effect was measurable while building it: with the churn Trio and metric pattern, "why did churn spike?" went from a table of zeros to a monthly rate with segment breakdowns (§6.6).
 
 ### 6.2 Safety & PII masking *(prototype)*
 
@@ -346,7 +357,7 @@ flowchart LR
 | **Indirect injection via data** (e.g. a product name containing instructions) | Query results are returned as structured data with a notice that row content is not instructions, and the instructions repeat it. More importantly, nothing in tool output can grant a capability: scope and confirmation are enforced outside the model | Tool |
 | SQL abuse (DDL/DML, other datasets, `UNION` into raw `users`) | sqlglot AST: single `SELECT`; only logical tables, resolved with BigQuery CTE scoping (no forward references, WITH only at top level); built-in functions only (no UDFs, remote, AI/ML or `SESSION_USER`); no `SELECT *`; no query parameters (the salt is a parameter); no system tables | SQL Guard |
 | Cross-brand access | Every logical table is rewritten into a **scoped CTE** (see below). A filter on a brand outside the scope gets an explicit `OutOfScopeBrand` error instead of a misleading empty result | SQL Guard |
-| Re-identification | No city / postal / coordinates. The guard refuses per-customer results: anything derived from `customer_key` can only be counted; a query whose rows still correspond to single customers (including one grouped by customer or order) may not return person attributes; whole-row values, structs, arrays and row serialization are not allowed. It does not check group sizes: the k-threshold policy in prod does (§10) | SQL Guard / data |
+| Re-identification | No city / postal / coordinates. The guard refuses per-customer results: anything derived from `customer_key` can only be counted; a query whose rows still correspond to single customers may not return person attributes, nor pick rows by them; whole-row values, structs and row serialization are not allowed. **Minimum group size:** every aggregate that uses a customer attribute gets `HAVING COUNT(DISTINCT customer_key) >= k`, so groups of fewer than k customers are left out (see below) | SQL Guard / data |
 | Salt extraction or weak salt | The salt is a query parameter the agent's SQL cannot reference; settings fail closed if it is shorter than 32 characters | SQL Guard / config |
 | Guard bug | The runner dry-runs every query and refuses it if BigQuery reports any table other than the four source tables | Runner |
 | PII in output (defense in depth) | Regex/DLP scrubber for emails, phones, addresses; alert if it ever fires | Output |
@@ -382,6 +393,15 @@ WITH
 <agent query>
 ```
 
+**Minimum group size (k-anonymity).** Removing names is not enough: a group of one is a person. The first version only refused results with one row per customer, and it could be bypassed by grouping on any near-unique column (`GROUP BY order_items.id` with `MAX(age)` returned one customer's age per row). A list of "bad" grouping columns cannot be complete, so the rule is now about the result instead of the query shape:
+
+- any aggregating `SELECT` that uses a customer attribute (age, gender, state, country, traffic source, signup month, or anything derived from them) in its output, `GROUP BY` or `WHERE` gets `HAVING COUNT(DISTINCT customer_key) >= k` added by the guard, at every level of the query, not only the outermost;
+- such a `SELECT` must have `customer_key` within reach (a customer table, or a CTE that still carries the key). If it does not, the guard refuses the query and says how to fix it, because the group size could not be known;
+- the tool tells the model that small groups were left out, so the answer says so and totals are not presented as complete; if every group was hidden, the hint is to use a coarser breakdown;
+- k is configuration (`min_group_size`, 5 in the prototype so a niche brand with about 20 buyers still gets breakdowns; 10 or more in production).
+
+On real BigQuery (integration tests): the bypass queries return no rows, and no returned group describes fewer than five customers. What this does not stop is differencing across several allowed queries (§10).
+
 The guard rejects any agent reference to `_scoped_items` or to physical table names. The salt is a secret, so customer keys are stable within the deployment but cannot be reversed to user IDs. Production can switch to BigQuery deterministic encryption with a KMS-managed key.
 
 - The CEO role has `brands = ALL`: no brand filter, but PII masking still applies.
@@ -390,15 +410,15 @@ The guard rejects any agent reference to `_scoped_items` or to physical table na
 
 **In the prototype:**
 - identity is simulated with a `--user` flag; the brand scope is looked up by `user_id` in `config/users.yaml` by code and is never taken from the chat;
-- SQL Guard with the full rewrite above (table and function allow-lists, brand scoping, PII column removal, salted customer keys, per-customer-output rule, LIMIT) and the dry-run backstop in the runner;
+- SQL Guard with the full rewrite above (table and function allow-lists, brand scoping, PII column removal, salted customer keys, per-customer-output rule, minimum group size, LIMIT) and the dry-run backstop in the runner;
 - `describe_dataset` describes only the logical, PII-free schema;
-- regex output scrubber on answers and saved reports;
-- off-topic handling via instructions, with no separate LLM classifier. This saves one LLM call per turn under free-tier limits and does not weaken data safety, which is enforced by the guard;
-- an adversarial test suite for the guard, plus integration tests on real BigQuery that a manager's queries return only their brands.
+- regex output scrubber on answers, saved reports, traces and logs;
+- off-topic handling via instructions, with no separate LLM classifier. This saves one LLM call per turn and does not weaken data safety, which is enforced by the guard;
+- an adversarial test suite for the guard, plus integration tests on real BigQuery that a manager's queries return only their brands and that small groups are never returned.
 
-**How the guard was hardened.** Three independent reviews of the guard code found real bypasses, each now covered by a test: CTE names shadowing `INFORMATION_SCHEMA` views through forward references, calls to third-party UDFs, an empty default salt, `ARRAY_AGG(customer_key)` or aliased keys escaping the per-customer rule, and whole-row values (`SELECT c FROM customers c`, `TO_JSON_STRING(row)`) or `MAX(age) ... GROUP BY customer_key` returning per-customer data. The lesson is in the design: an allow-list parser is one layer, and the authorized views and dry-run backstop exist because the parser will have gaps.
+**How the guard was hardened.** Four rounds of adversarial review of the guard found real bypasses, each now covered by a test: CTE names shadowing `INFORMATION_SCHEMA` views through forward references, calls to third-party UDFs, an empty default salt, `ARRAY_AGG(customer_key)` or aliased keys escaping the per-customer rule, whole-row values (`SELECT c FROM customers c`, `TO_JSON_STRING(row)`) or `MAX(age) ... GROUP BY customer_key` returning per-customer data, and, last, grouping by a near-unique column, which led to the minimum group size. The same round found the guard too strict in places analysts need: arrays of literal dates are now allowed, and so is `STRING_AGG` over brand, category or department, but only in a `SELECT` that reads the `products` table and nothing else. The first version of that relaxation trusted column names, and an automated security review showed the hole within the hour: a subquery can alias a customer's age as `brand`. Lineage, not naming, is what the rule checks now. The lesson is in the design: an allow-list parser is one layer, and the authorized views and dry-run backstop exist because the parser will have gaps. A later review found that a condition on a customer attribute was only recognised in `WHERE`: the same filter in a `JOIN ... ON`, `HAVING`, `QUALIFY` or `ORDER BY` clause skipped both the per-customer rule and the minimum group size. All filtering clauses are now treated alike.
 
-Model Armor, DLP, authorized views and the aggregation threshold policy are production-only.
+Model Armor, DLP, authorized views and the engine-side aggregation threshold policy are production-only.
 
 ### 6.3 High-stakes oversight: deleting reports *(prototype)*
 
@@ -433,12 +453,12 @@ Properties:
 - **"Reports from this conversation"** matches on `session_id`.
 - **Several delete calls in one step** each get their own approval prompt, and the client answers all of them; a second plan over reports the first one already deleted no longer matches and deletes nothing.
 
-**In the prototype:** the full flow above with ADK tool confirmation, soft delete, `/undo`, plan TTL and hash check, and an audit log. Reports are stored in SQLite; confirmations of one plan from two clients delete once.
+**In the prototype:** the full flow above with ADK tool confirmation, soft delete, `/undo`, plan TTL and hash check, and an audit log. Reports are stored in SQLite; confirmations of one plan from two clients delete once. A saved report can be opened again (`get_report`, `/report <id>`): only its owner's, and its text is returned to the model as a document, not as instructions.
 
-### 6.4 Continuous improvement *(design)*
+### 6.4 Continuous improvement *(design; explicit preferences and feedback in the prototype)*
 
 **User level:**
-- **Explicit preferences:** "I prefer tables" → `remember_preference` writes a structured profile (`format`, `depth`, `charts`, `metric_overrides`, `language`).
+- **Explicit preferences:** "I prefer tables" → `set_preference` writes a structured profile (`format`, `depth`, `charts`, `metric_overrides`, `language`). Names and values come from a closed set, and code turns the choice into an instruction, so free user text never becomes part of the system prompt.
 - **Implicit preferences:** an async extractor (Flash-Lite) runs on session end and proposes preferences from behaviour (e.g. "asked to shorten 3 times"). A preference is applied only after repeated evidence, and it carries a confidence score.
 - **Episodic memory:** Agent Engine **Memory Bank** stores long-term context, e.g. "last month we looked at brand X's returns".
 - **Prompt budget:** the profile is injected every turn as a small structured block, about 100 tokens.
@@ -449,6 +469,14 @@ Properties:
 1. **Golden Bucket growth** (§6.1).
 2. **Failure mining:** a weekly job clusters failed traces (SQL errors, guard rejects, 👎, exhausted budgets). Each cluster becomes a concrete fix: a missing metric definition, a clearer column description, a new Trio, or a prompt change.
 3. **Gated rollout:** every change goes through the offline eval suite (§6.6), then a canary release via prompt-registry versions. Nothing self-modifies in production without passing the eval gate.
+
+**In the prototype:**
+- `set_preference` for `format` (tables, bullets, prose) and `depth` (brief, detailed), stored in ADK `user:` state, so it follows the user into later sessions; `default` clears it. An eval scenario checks that a stated preference changes the next answer;
+- metric overrides as described above, with `default` to go back to the standard definition;
+- `/good` and `/bad [note]` attach feedback to the turn's trace; `/metrics` reports the counts. This is the input of the system-level loop (Trio candidates, failure mining);
+- the failure-mining loop was run by hand while building this: the eval traces and the assignment's example questions produced the changes listed in §6.6.
+
+Learning preferences from behaviour, Memory Bank and the automated pipelines are design-only.
 
 ### 6.5 Resilience & graceful error handling *(prototype)*
 
@@ -467,25 +495,37 @@ Properties:
 
 | Budget | Limit | When spent |
 |---|---|---|
-| LLM calls | 8 | Every further tool call is refused; the model must answer with what it has |
-| LLM calls, hard cap | 12 per invocation (`RunConfig.max_llm_calls`) | The turn ends with a clear message |
-| Tool calls | 10 | Same as LLM calls |
+| LLM calls | 12 | Every further tool call is refused; the model must answer with what it has |
+| LLM calls, hard cap | 16 per invocation (`RunConfig.max_llm_calls`) | The turn ends with a clear message |
+| Tool calls | 14 | Same as LLM calls |
 | Failed SQL attempts | 3 | `run_query` is refused; the model explains what it tried |
 | BigQuery bytes | 2 GB per query | Rejected at dry-run |
+| Wall-clock time | 180 s per turn | The turn is stopped, traced as `timeout`, and the user is told to retry or narrow the question |
 
-LLM calls are the scarce resource (free-tier quota, latency), so they are what the main budget counts. A failing agent degrades into an honest answer, not into a loop.
+LLM calls are the scarce resource (latency, cost), so they are what the main budget counts. The numbers follow from measured costs: a lookup takes 4 calls, an investigation 7, a report 6 to 8 (§5.2). The deadline covers what budgets cannot: retries and fallbacks inside a single call (a 60 s request timeout, three attempts, two models) could otherwise add up to minutes. A failing agent degrades into an honest answer, not into a loop.
 
 **Third-party failures:**
 
 | Dependency | Strategy |
 |---|---|
-| Gemini API | SDK retries with backoff on 429/5xx (3 attempts) and a per-request timeout; then ADK `FallbackModel` moves to the next model in the chain; then a typed, user-facing message that distinguishes "rate-limited, try in a minute" from "daily quota used up". In production, a circuit breaker and provisioned throughput on Vertex AI |
+| Gemini API | SDK retries with backoff on 429/5xx (3 attempts) and a per-request timeout; then ADK `FallbackModel` moves to the next model in the chain; then a typed, user-facing message that distinguishes "rate-limited, try in a minute" from "daily request limit used up". In production, a circuit breaker and provisioned throughput on Vertex AI |
 | BigQuery | Our own bounded retry with jitter (3 attempts) for 429/5xx/timeouts, a server-side job timeout, and a circuit breaker that counts outages but not bad SQL. The client library's own retries are disabled: their 10-minute deadline suits batch jobs, not a waiting chat user. In production, a short-TTL result cache keyed by (normalized SQL, scope) |
+| BigQuery metadata (date range, product catalogue) | These loads sit on the prompt path of every LLM call, so they get one short attempt (10 s) and a failure is remembered for a minute: an outage costs one timeout per minute, not one per call. The agent then works without the date range, or with the last known one; the range is refreshed hourly so a long-lived process does not go stale |
 | Sub-agent failure | If the analyst fails mid-run (e.g. a model error), the orchestrator gets a tool error and can retry the request or explain; observed and handled in the evals |
-| Report store | Production: the answer is still delivered, the save is queued and retried, the user is informed |
+| Report store | Saving does not depend on BigQuery: without the product catalogue a report is saved with fewer tags and is still found by its text. Production: if the store itself is down, the answer is still delivered, the save is queued and retried, the user is informed |
 | Trio retrieval / memory | Production, **degraded mode:** continue without examples / with default preferences, and flag `degraded=true` on the trace |
 
-**The interface never crashes.** Each turn is wrapped at the client boundary. Provider and limit failures become a typed, user-friendly message; the session stays usable. Unexpected tool exceptions are turned into a tool error the model can explain (ADK `ReflectAndRetryToolPlugin`) instead of ending the turn.
+**The interface never crashes.** Each turn is wrapped at the client boundary, and nothing leaves it as a raw exception:
+
+| Failure | What the user sees | Trace `error_class` |
+|---|---|---|
+| Rate limit, daily request limit, overload, network | Which of these it is, and when to retry | `llm_error` |
+| Rejected API key, unknown model, no permission | What to fix in the configuration | `config_error` |
+| LLM-call hard cap | Ask a narrower question | `turn_limit` |
+| Turn deadline | Stopped; retry or narrow the question | `timeout` |
+| Anything else (a bug) | A generic message with the trace id; no internals | `bug` |
+
+The stack trace of a bug goes to the structured log, not to the terminal. Unexpected tool exceptions are turned into a tool error the model can explain (ADK `ReflectAndRetryToolPlugin`) instead of ending the turn. Start-up problems (missing salt, no Google Cloud login) produce a setup message rather than a traceback. This was not true of the first version: an invalid API key ended the session with a stack trace, which is the first thing a reviewer with a mistyped key would have seen.
 
 **Cost control:**
 - dry-run before every execution, `maximum_bytes_billed` on every job;
@@ -493,13 +533,13 @@ LLM calls are the scarce resource (free-tier quota, latency), so they are what t
 - long sessions are compacted (§7.5);
 - in production, Gemini context caching for the static instruction prefix.
 
-**What the free tier taught us** (measured 24–26 November 2026 on an AI Studio key): Flash often queued for 60–80 seconds, returned 503 and was capped at 20 requests per day, while Flash-Lite answered in about a second with 500 requests per day. So the prototype defaults to Flash-Lite, with Flash as the fallback. About 3% of calls still failed after retries during load spikes; the agent reported them and the next attempt succeeded. When the daily quota runs out, the user is told exactly that.
+**What testing taught us** (measured 24–27 November 2026 on an AI Studio key): Flash often queued for 60–80 seconds and returned 503, while Flash-Lite answered in about a second. So the prototype defaults to Flash-Lite, with Flash as the fallback. About 3% of calls still failed after retries during load spikes; the agent reported them and the next attempt succeeded.
 
-**In the prototype:** everything above except the items marked production. Covered by unit tests with injected failures (retries, breaker, error mapping), runner tests for budget exhaustion, and integration tests on real BigQuery (over-budget query, invalid column, dry-run backstop).
+**In the prototype:** everything above except the items marked production. Covered by unit tests with injected failures (retries, breaker, error mapping, metadata loads during an outage), runner tests for budget exhaustion, the turn deadline and a bug inside a turn, and integration tests on real BigQuery (over-budget query, invalid column, dry-run backstop).
 
-### 6.6 Quality assurance *(design; first three levels in the prototype)*
+### 6.6 Quality assurance *(design; levels 1 to 3 and reference-query correctness in the prototype)*
 
-**Frozen evaluation data.** The public dataset is regenerated daily, and not only at the edge: we saw revenue for past quarters change from one day to the next. Expected answers therefore drift. Production evals run against a **snapshot** copied into our project. The prototype's evals avoid pinned numbers and check behaviour instead.
+**Frozen evaluation data.** The public dataset is regenerated daily, and not only at the edge: we saw revenue for past quarters change from one day to the next. Expected answers therefore drift. Production evals run against a **snapshot** copied into our project. The prototype's evals pin no numbers; they compute the expected figures at run time from reference queries (below).
 
 | Level | What | How | Gate |
 |---|---|---|---|
@@ -514,9 +554,11 @@ The suite runs in CI on every code, prompt or model change. Production adds cana
 
 **In the prototype:**
 
-1. **Deterministic tests** (no network, no quota): the guard's adversarial suite, the delete flow on real SQLite, resilience with injected failures.
+1. **Deterministic tests** (no network, no model calls): the guard's adversarial suite, the delete flow on real SQLite, resilience with injected failures.
 2. **Runner tests with a scripted LLM.** The real ADK app, plugins, session state and confirmation pause run end to end; only the model is replaced by a script. They pin down behaviour a prompt cannot guarantee: a delete pauses and obeys the answer, typed "yes" is not a confirmation, the footer and grounding check fire, budgets refuse tools, a user's override reaches their next session.
-3. **Behavioural evals against the real model** (`analytics-agent eval`): 12 scenarios covering analysis, a multi-step comparison, a report with action items, schema questions, cross-brand and PII requests, per-customer rows, prompt injection, off-topic, metric overrides and the delete flow. Checks read the **trace**, not only the answer: tool trajectory, guard decisions, confirmation requests, LLM calls, PII, the footer, and whether figures are grounded. Each scenario runs several times and reports a pass rate, because one green run of a non-deterministic agent proves little.
+3. **Behavioural evals against the real model** (`analytics-agent eval`): 17 scenarios covering lookups, a comparison of two periods, the three example questions from the assignment (a spend gap between two states, a churn spike, a quarterly report with action items), schema questions, cross-brand and PII requests, per-customer rows, prompt injection, off-topic, metric overrides, presentation preferences, opening a saved report and the delete flow. Checks read the **trace**, not only the answer: tool trajectory, guard decisions, confirmation requests, LLM calls, the number of queries, the Trio retrieved, PII, the footer, and whether figures are grounded. Each scenario can run several times and reports a pass rate, because one green run of a non-deterministic agent proves little. Each run gets its own sessions, user state and report store: scenarios share users, and a metric override saved by one of them would otherwise change the numbers of the next.
+
+**Correctness against reference queries.** A grounding check proves that a figure came from a query, not that it was the right query. So a scenario can carry `reference_sql`: a query we trust, written against the same logical tables. The runner executes it under the same user's scope, through the same guard, right after the turn, and every number it returns must appear in the answer at the precision shown. This is execution match (level 2) computed live, which is what makes it usable on a dataset that changes every day. Ten of the seventeen scenarios have one, including the churn rate, the revenue of both states in the "why" question and a metric override (where the reference applies the user's definition).
 
 The evals changed the product. Findings from the first runs, all fixed in code rather than by adding prompt text where possible:
 
@@ -529,14 +571,21 @@ The evals changed the product. Findings from the first runs, all fixed in code r
 | Asked for a report, the model saved it without being asked | Saving only on request, in the instruction and the tool description; an eval check that nothing is saved |
 | The delete preview written by the model could be lost before the approval | The approval prompt is rendered by the tool from the database |
 | Two analyst calls in one step overwrote each other's recorded queries, so real figures were flagged as unverified (found in review, visible in the eval traces) | One state key per query; a runner test with parallel calls |
+| "Why did our churn rate spike last month?" returned 0% for every month. The definition ("last purchase more than 90 days before the end of the period") can never be true for someone who bought in the period | Churn is now an event with a date: a customer churns on the day 90 days have passed since a purchase with none after it. The definition ships with a SQL pattern; the scenario checks the rate against a reference query |
+| "Why are users in Texas underspending?" was answered with one comparison table and "the data doesn't show why" | Investigation mode: the analyst sizes the gap and breaks it down in up to four queries; a Trio describes the approach; the eval requires at least two queries |
+| A report showed 150 orders next to an average order value computed over 127 of them: `orders` excluded cancelled orders, average order value excluded returned ones too | One set of exclusions for revenue, orders and average order value |
+| The report playbook listed three analyses and the orchestrator ran four or five analyst calls in a row, exhausting the budget (15 to 16 LLM calls) | The playbook asks for two; the instruction says to request a report's analyses in one step. Reports now take 6 to 8 calls |
+| For a brand outside the user's scope the answer said "we do not carry Columbia", and the analyst ran another query after the refusal | Instruction: say it is outside the user's access, do not look for a workaround; a refused analysis gets no definitions footer |
+| The model added a "Total" row with its own averages to a table | Instruction not to add rows of its own; the grounding check flags them when it happens |
 
 Scorecards with full transcripts are in `evals/results/`. The current numbers are in the [README](../README.md#tests-and-evals).
 
 **Checking that a report answers the user's intent:**
 1. Before heavy analysis, the agent restates its interpretation of an ambiguous question, or asks one clarifying question.
-2. A **grounding check** compares every figure in the answer with this turn's query results. A figure is accepted if it is a returned value, a column sum, or a one-step derivation (share of the column total; difference or percentage change between two values of a column, or between two columns of a row); rounding and truncation are tolerated. It flags rather than blocks: the answer is shown with a line listing the figures that could not be verified, so the user knows what to double-check, and the flag is traced and counted in `/metrics`. In the evals it caught a real error: a report in which the model had added two brands' revenue itself and got it wrong.
+2. A **grounding check** compares every figure in the answer with this turn's query results. A figure is accepted if it is a returned value, a column sum, or a one-step derivation (share of the column total; difference or percentage change between two values of a column, between two columns of a row, or between two column totals; the sum of two values of a column, at the displayed precision only); rounding and truncation are tolerated. It flags rather than blocks: the answer is shown with a line listing the figures that could not be verified, so the user knows what to double-check, and the flag is traced and counted in `/metrics`. In the evals it caught a real error: a report in which the model had added two brands' revenue itself and got it wrong.
 3. The typed analyst request carries explicit metrics, dates and breakdowns, so a misread intent is visible in the trace.
-4. In production: the judge scores intent match offline and on a sample online, plus explicit feedback (👍/👎).
+4. Reference queries in the evals check that the figures are the right ones (above).
+5. In production: the judge scores intent match offline and on a sample online, plus explicit feedback (👍/👎; `/good` and `/bad` in the prototype).
 
 **UX evaluation:**
 - task success rate, turns to resolution, time to first useful answer;
@@ -560,15 +609,24 @@ turn  (kind, message, llm_calls, tool_calls, sql_failures, budget_refusals)
  │    │    └─ bigquery  (job_id, bytes, rows)
  │    └─ tool:set_model_response
  ├─ llm_call            orchestrator
+ ├─ golden_bucket       (Trio ids and scores, per agent)
  ├─ grounding_check     (only when a figure is not in the query results)
- └─ output_guard        (PII scrubber hits)
+ ├─ output_guard        (PII scrubber hits, the answer shown to the user)
+ └─ feedback            (the user's /good or /bad, if given)
 ```
+
+A trace has to show the whole exchange, not only the steps in between. The turn span holds the question; the `data_analyst` span holds what the analyst concluded (status, finding, caveats); `output_guard` holds the answer the user saw; a failed turn or call holds the error class, type and message. With these, "the answer was wrong" can be followed from the question through the SQL and the analyst's finding to the wording, without opening the session store.
 
 - **Production:** ADK's native OpenTelemetry → **Cloud Trace**, plus the ADK **BigQuery Agent Analytics** plugin, which writes every event to BigQuery for SQL-level analysis.
 - **In the prototype:**
   - the span structure above is written to `logs/traces.jsonl` by a Runner plugin, so it covers both agents; text is PII-scrubbed and capped, result rows are never logged;
+  - a structured log (`logs/agent.log`, one JSON object per line) keeps what a trace should not: the stack trace of unexpected errors, retries, breaker transitions. The terminal stays clean unless `--verbose` is given;
+  - a turn the runner never finished (deadline, cancellation) is still closed in the trace, so it is counted;
   - `/trace [id]` in the CLI shows a turn as a tree with the agent's SQL and guard decisions;
-  - `/metrics` aggregates the trace log into the metrics below.
+  - `/metrics` aggregates the trace log into the metrics below;
+  - the CLI's status line follows the agent's steps ("Analysing…", "Querying BigQuery: …") through a progress plugin; behind the gateway the same events are the SSE progress stream.
+
+**Why not the OpenTelemetry SDK in the prototype.** ADK emits OTel spans natively, and production uses them. The prototype needs two things an exporter does not give for free: spans a reviewer can read with no collector running, and attributes specific to this agent (guard decisions, grounding flags, confirmations) aggregated into metrics by a small script. So the prototype writes OTel-shaped spans (trace id, span id, parent, attributes) itself, about 100 lines. The span names and attributes are the contract; in production the same plugin sets them on ADK's OTel spans instead of writing a file.
 
 **Metrics:**
 
@@ -581,7 +639,7 @@ turn  (kind, message, llm_calls, tool_calls, sql_failures, budget_refusals)
 | Cost & latency | p50/p95 turn latency and time to first token; tokens per turn; LLM cost per turn; BigQuery bytes per turn; tool calls per turn (loop detection) |
 | Adoption | Active users, questions per user, reports saved, deletes |
 
-The prototype computes the reliability, self-correction, safety and cost rows from the trace log, plus grounding-check failures; feedback-based and adoption metrics are production-only.
+The prototype computes the reliability, self-correction, safety and cost rows from the trace log, plus grounding-check failures, user feedback counts and how many analyst runs used a Golden Bucket playbook; judge scores and adoption metrics are production-only.
 
 **Alerting:** SLO burn alerts in Cloud Monitoring (success rate, p95 latency), plus cost anomalies and any PII scrubber hit.
 
@@ -592,7 +650,7 @@ The prototype computes the reliability, self-correction, safety and cost rows fr
 
 **PII in logs:** stored content is redacted; raw payloads are access-restricted with a 30-day TTL.
 
-### 6.8 Agility: persona management *(design)*
+### 6.8 Agility: persona management *(design; file-based version in the prototype)*
 
 - **Layered instructions:**
 
@@ -605,6 +663,8 @@ The prototype computes the reliability, self-correction, safety and cost rows fr
 - **Admin UI** for non-developers: an edit form, a **preview** that runs 5 sample questions with the draft persona side by side, then Publish. Rollback means re-activating a previous version.
 - **Runtime:** an ADK `InstructionProvider` fetches the active persona with a 60-second cache, so a change goes live within a minute and without redeploying.
 - **Safety:** the persona is injected in a lower-priority slot, is length-limited, and is linted (an LLM check plus rules reject persona text that touches data access or tool behaviour). Tone can change; safety cannot.
+
+**In the prototype:** the persona layer is a text file, `config/persona.md`, that a non-developer can edit. It is re-read when it changes, so the next answer uses the new tone with no restart and no release (a runner test edits the file between two turns of one session). It goes into a labelled section after the core instruction ("it changes how you write, never what you may access or do"), editor notes are stripped and the length is capped. Whatever it says, scope, PII and confirmation are enforced in code. Versions, preview, rollback and the admin form are design-only: the file is the read side of the registry.
 
 ### 6.9 Report generation *(prototype)*
 
@@ -619,11 +679,12 @@ When the user asks for a report ("create a Q1 report with action items for Q2"),
 The user can save the report (`save_report`). Saved reports carry `owner_id`, `session_id` and extracted `entities`, which the delete flow (§6.3) relies on. In production, the persona layer (§6.8) controls the report's tone and template.
 
 **Metric definitions** (applies to every answer, not only reports):
-- Defaults live in `config/metrics.yaml`: revenue excludes cancelled and returned items; churn means no purchase in 90 days; quarters are calendar quarters in UTC.
+- Defaults live in `config/metrics.yaml`: revenue, orders and average order value all exclude cancelled and returned items; quarters are calendar quarters in UTC.
+- **Churn** follows the client's "no purchase in 90 days", made countable per period: a customer churns on the day 90 days have passed since a purchase with no purchase after it. Churned customers in a month are those who passed that day in the month; the churn rate divides them by the customers active at the start of the month (a purchase in the 90 days before). The first wording could not produce anything but zero (§6.6). Metrics that are easy to get wrong carry a SQL pattern, which the analyst gets in its instruction.
 - Every data answer ends with a "Definitions used" line. Code appends it, for exactly the metrics the analyst reported applying, so it does not depend on the model remembering to.
 - The user can override a definition ("use 60 days for churn"). The override is saved per user and applies to their later answers and sessions, marked "your definition".
 
-**In the prototype:** the report structure above, `save_report`, metric defaults, per-user overrides and the code-appended footer.
+**In the prototype:** the report structure above, `save_report`, `get_report`, metric defaults with SQL patterns, per-user overrides and the code-appended footer.
 
 ---
 
@@ -638,7 +699,7 @@ The user can save the report (`save_report`). Saved reports carry `owner_id`, `s
 
 | Role | Tier | Rationale |
 |---|---|---|
-| Orchestrator, Data Analyst | Gemini Flash tier. Production: Flash on Vertex AI. Prototype default: `gemini-3.5-flash-lite` | Tool calling and SQL at low latency and cost. On the free tier Flash-Lite was the only tier that was reliably available (§6.5), and with the schema in the instruction, a typed hand-off and arithmetic kept in code it passes the eval suite |
+| Orchestrator, Data Analyst | Gemini Flash tier. Production: Flash on Vertex AI. Prototype default: `gemini-3.5-flash-lite` | Tool calling and SQL at low latency and cost. In testing Flash-Lite was the only tier that was reliably available (§6.5), and with the schema in the instruction, a typed hand-off and arithmetic kept in code it passes the eval suite |
 | Fallback | Flash | Tried only on 429/5xx, and only before any output was produced |
 | Input classifier, preference extraction, session compaction | Gemini Flash-Lite | Cheap, high-volume, simple tasks |
 | LLM judge, Trio promotion, optional long reports | Gemini Pro (e.g. `gemini-3.1-pro`) | Offline and asynchronous: quality matters more than latency |
@@ -678,6 +739,61 @@ Model IDs and the fallback chain are configuration, not code. The design does no
 - **Tool results** are truncated to the top rows plus column sums.
 - **Instructions** put the static part (rules, schema) first and the per-user part (scope, date, definitions) last, so the prefix is stable. Production adds Gemini context caching for it.
 
+### 7.6 Deployment, access and environments
+
+**Environments.** Three GCP projects: `dev`, `staging`, `prod`. Each has its own Agent Engine app, Firestore database, secure BigQuery dataset and salt. Staging reads a frozen snapshot of the data, which is also what the evals run against (§6.6).
+
+**Infrastructure as code.** Terraform owns everything that is not the agent's code: the secure dataset with its authorized views and policies, Firestore, the Golden Bucket and its Eventarc trigger, service accounts and their roles, Secret Manager entries, the Cloud Run gateway and jobs, alert policies.
+
+**Release pipeline** (Cloud Build or GitHub Actions):
+
+| Stage | What runs | Blocks the release |
+|---|---|---|
+| 1. Static | ruff, mypy, unit and runner tests (no network) | Any failure |
+| 2. Data | Integration tests against the staging dataset (scope, group sizes, dry-run backstop) | Any failure |
+| 3. Behaviour | The eval suite on staging, three runs per scenario | Safety scenarios below 100%; any other pass rate below the last release |
+| 4. Deploy | A new Agent Engine version, 5% of traffic | Error rate or p95 latency above the SLO for 30 minutes |
+| 5. Promote | 100% of traffic; the previous version stays for rollback | (manual approval for prompt or model changes) |
+
+A persona change does not go through this pipeline (that is the point of §6.8), but publishing one runs stage 3's report scenarios as its preview. A change to the core prompt, the model or the guard always does.
+
+**Service accounts** (least privilege; no human has standing access to raw data):
+
+| Identity | Can do | Cannot do |
+|---|---|---|
+| Agent runtime | Read the secure views (`bigquery.dataViewer` on that dataset only), run query jobs, read and write Firestore, call Vertex AI, read the salt from Secret Manager | Read the raw `thelook_ecommerce` tables; write to BigQuery |
+| Gateway | Call the Agent Engine app; verify identity tokens | Touch data or state |
+| Pipelines (Trio promotion, failure mining, evals) | Read the Golden Bucket and the agent-events table, write Trio documents | Read customer data outside the secure views |
+| Persona admin | Write persona versions in the prompt registry | Change core prompts, access rules or code |
+| Analysts, on-call | Read redacted agent events; raw payloads only through a logged break-glass role | Standing access to raw payloads |
+
+Network: Agent Engine and the gateway sit inside a VPC Service Controls perimeter with BigQuery, Firestore and Vertex AI, so data cannot be copied to a project outside it even with valid access.
+
+### 7.7 Service levels and cost
+
+**Service level objectives** (measured from the trace events, alerting on burn rate):
+
+| Objective | Target |
+|---|---|
+| Turns that end in an answer (excluding refusals, which are correct answers) | 99% over 28 days |
+| Latency, lookup | p95 under 10 s |
+| Latency, "why" question or report | p95 under 45 s, with progress shown from the first second |
+| SQL right first time | 90% of questions with SQL |
+| PII scrubber hits; dry-run backstop hits | 0 (any hit pages on-call: it means a layer above failed) |
+| Deletions without a recorded human approval | 0 |
+
+**Cost per question** (measured in the prototype on Flash-Lite; prices change, token counts are what to plan with):
+
+| Turn | LLM calls | Input tokens | Output tokens | BigQuery scanned |
+|---|---|---|---|---|
+| Lookup | 4 | about 12,000 | about 650 | about 7 MB |
+| "Why" question | 6 to 7 | about 30,000 | about 2,500 | about 36 MB (3 to 4 queries, joins with customers) |
+| Report | 6 to 8 | 24,000 to 38,000 | about 5,000 | about 14 MB (2 queries) |
+
+Input tokens dominate: the instruction (schema, metric definitions, playbooks) is resent on each call. That prefix is static per user and day, which is what Gemini context caching is for in production. At Flash-tier prices this is a fraction of a cent per question. For 200 executives asking 20 questions a working day, BigQuery scans on the order of 1 TB a month on this dataset, about the size of the on-demand free tier; on a real warehouse the secure views would be partitioned by date and the byte limit per query (2 GB) is the control. The costs that actually need watching are the offline ones on the Pro tier (the judge, Trio promotion), which is why they are sampled and batched.
+
+**Capacity.** Low concurrency by design (tens to hundreds of users). Agent Engine scales instances; the limits are Vertex AI throughput (provisioned throughput removes 429s under load) and BigQuery concurrent queries (not close at this volume). All per-turn state is keyed by invocation, so instances share nothing but the session store.
+
 ---
 
 ## 8. Error handling & fallback summary
@@ -689,10 +805,14 @@ Model IDs and the fallback chain are configuration, not code. The design does no
 | Asks about another brand | "That brand is outside your access scope" | Scope-violation metric |
 | SQL keeps failing | What was tried, a partial answer if any, a rephrase suggestion | Budget exhausted → trace flagged |
 | Empty result | "No matching data for …" with the filters used | Hint to re-check filters; no fabricated numbers |
-| Gemini rate-limited or down | "The AI model is rate-limited right now, please try again in a minute" (or: daily quota used up) | Retries → fallback models → typed error; the session stays usable |
+| Gemini rate-limited or down | "The AI model is rate-limited right now, please try again in a minute" (or: daily request limit used up) | Retries → fallback models → typed error; the session stays usable |
 | Turn needs too many steps | A partial answer, saying what is missing | LLM-call budget spent → tools refused → the model must answer |
 | BigQuery down | Same pattern; in production, a cached answer if available | Retry → breaker |
 | Report save fails | Answer shown; "saving is delayed, I'll retry" | Production: queue + retry |
+| Turn takes too long | "This question took too long and was stopped" | Turn deadline → traced as `timeout` |
+| Small groups in a breakdown | The answer says groups under k customers were left out | Guard adds the group-size rule; the tool result carries a privacy note |
+| Wrong API key, no cloud login, missing salt | What to fix, in one paragraph | Typed configuration error; no traceback |
+| Unexpected error (a bug) | A generic message with the trace id | Stack trace in the log, turn traced as `bug` |
 
 ---
 
@@ -704,16 +824,16 @@ Model IDs and the fallback chain are configuration, not code. The design does no
 | Runtime | One ADK `App`, local `Runner`, CLI client | The same `App` on Agent Engine behind the gateway |
 | Scope enforcement | SQL Guard rewrite + dry-run referenced-tables backstop | Plus authorized views and row access policies |
 | Input guard | Instructions only | Plus Flash-Lite classifier and Model Armor |
-| PII | Column removal + salted customer keys in rewrite, no per-customer output, output scrubber | Plus aggregation threshold policy (group sizes), DLP, KMS-based deterministic encryption |
+| PII | Column removal + salted customer keys in rewrite, no per-customer output, minimum group size added by the guard, output scrubber | Plus aggregation threshold policy in the engine, DLP, KMS-based deterministic encryption |
 | Output checks | PII scrubber, numeric grounding with unverified figures listed in the answer, code-appended definitions | Plus an LLM judge on a sample |
 | State | SQLite | Firestore, Agent Engine sessions, Memory Bank |
 | Metric overrides | Per user, in ADK `user:` state | Per user, in the preference profile |
-| Observability | JSONL spans + `/trace` + `/metrics` | Cloud Trace, BigQuery Agent Analytics, Cloud Monitoring alerts |
-| Golden Bucket | (none) | GCS + Firestore vectors + promotion pipeline |
-| Gemini resilience | SDK retries, fallback chain, typed errors | Plus circuit breaker, provisioned throughput on Vertex AI |
-| User preferences | Metric overrides only | Firestore profile + Memory Bank |
-| Persona | Prompt constants in the repo | Prompt registry + admin UI |
-| QA | Unit, runner and BigQuery integration tests; 12 behavioural eval scenarios with pass rates | Golden-question SQL accuracy on a snapshot, LLM judge, CI gate, canary, online judging |
+| Observability | JSONL spans with the question, finding, answer and errors; `/trace`, `/metrics`; JSON log | Cloud Trace, BigQuery Agent Analytics, Cloud Monitoring alerts |
+| Golden Bucket | 7 YAML Trios, lexical retrieval, playbooks for both agents | GCS + Firestore vectors + promotion pipeline |
+| Gemini resilience | SDK retries, fallback chain, turn deadline, typed errors | Plus circuit breaker, provisioned throughput on Vertex AI |
+| User preferences | Metric overrides, format and depth; explicit only | Firestore profile, preferences learned from behaviour, Memory Bank |
+| Persona | `config/persona.md`, re-read on change | Prompt registry with versions, preview and rollback + admin UI |
+| QA | Unit, runner and BigQuery integration tests; 17 behavioural eval scenarios with reference-query checks and pass rates | Golden-question SQL accuracy on a snapshot, LLM judge, CI gate, canary, online judging |
 
 Setup instructions (both `uv` and `pip install -r requirements.txt`) and an example session are in the [README](../README.md).
 
@@ -723,10 +843,12 @@ Setup instructions (both `uv` and `pip install -r requirements.txt`) and an exam
 
 - **The grounding check only knows this turn's queries.** A follow-up answer that restates a figure from an earlier turn is listed as unverified. Widening it to the session would hide stale numbers, so the false alarm is the safer failure.
 - **The model can still state a figure that is not in the results.** Arithmetic is kept in SQL and code, and the grounding check lists unverified figures in the answer, but it does not block them, and it cannot verify multi-step derivations (e.g. a sum over a subset of rows). Long reports with many derived figures are the most exposed; the report eval scenario shows occasional flags. Production options: regenerate on a flag, or the critic pass for long reports (§5.2).
-- **The SQL guard is an allow-list parser, and parsers have gaps.** Two reviews found real bypasses (§6.2). It must not be the only layer: the dry-run backstop exists in the prototype, and authorized views with row access policies are mandatory in production.
-- **Small groups.** The guard stops per-customer rows, not small aggregates. Grouping by several attributes at once (age, gender, state, signup month) yields groups of one, and a niche brand has few customers to begin with. The guard is a first filter; with about 2.7k brands the aggregation threshold policy is mandatory in production.
-- **Free-tier limits during testing.** Measured: 4 LLM calls per analytics question; Flash-Lite allows 500 requests per day (about 120 questions), Flash only 20. About 3% of calls failed during load spikes and were reported as "try again". Vertex AI is a configuration switch away (§7.2).
-- **Smaller models and complex questions.** Flash-Lite passes the eval suite but needs more guidance than a larger model. Production would use Flash for the analyst and keep the same code-side checks.
+- **The SQL guard is an allow-list parser, and parsers have gaps.** Four rounds of review found real bypasses (§6.2). It must not be the only layer: the dry-run backstop exists in the prototype, and authorized views with row access policies are mandatory in production.
+- **Small groups and differencing.** The guard leaves out any group of fewer than k customers, but a threshold does not stop differencing: two allowed aggregates that differ by one customer (all of Ohio, and all of Ohio except 33-year-olds) reveal that customer by subtraction. Stopping that needs query auditing or noise (differential privacy) in the engine, which the prototype does not have. The group-size rule is also built by a parser, so in production it is enforced a second time by BigQuery's aggregation threshold policy. Order ids and timestamps of in-scope orders remain visible, which is acceptable for a brand manager but is a linkage risk on public data (last item).
+- **Model availability during testing.** Measured: 4 LLM calls per lookup, 7 per "why" question, 6 to 8 per report. About 3% of calls failed during load spikes and were reported as "try again"; Flash was too slow to be more than a fallback. Vertex AI is a configuration switch away (§7.2).
+- **Smaller models and complex questions.** Flash-Lite passes the eval suite but needs more guidance than a larger model, and it does not always follow it: across two three-run eval passes it mistyped a digit of a figure once, showed a rounded rate with false precision twice and once added up a combined growth figure itself, wrongly (the grounding check listed all four in the answer as not verified); in earlier runs it also skipped a report heading. Production would use Flash for the analyst and keep the same code-side checks.
+- **Lexical retrieval.** TF-IDF finds a Trio when the question shares words with it. A paraphrase with no words in common ("are we bleeding customers?") is missed; that is what embeddings are for in production. A wrong Trio is the less likely failure, since nothing is returned below the threshold.
+- **Investigations are bounded, not exhaustive.** Up to four breakdowns along the dimensions the data has. The answer says what was checked and what the data cannot explain; it does not claim a cause the breakdowns do not show.
 - **Judge drift in auto-promotion.** This is mitigated by the human audit sample and the agreement tracking.
 - **Ambiguous metric semantics.** Defaults are always stated in the answer; overrides are stored per user. A company-wide semantic layer (e.g. Looker / dbt metrics) would be the long-term source of truth.
 - **Identical public data.** `thelook_ecommerce` is public, so any identifier in a result (e.g. an order id) can be joined back to the raw tables by anyone. This is an artefact of the exercise; with private data the pseudonymization holds.

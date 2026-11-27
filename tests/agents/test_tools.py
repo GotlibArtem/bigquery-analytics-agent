@@ -25,6 +25,7 @@ from analytics_agent.agents.tools import (
     run_query_core,
     save_report_core,
     set_metric_definition_core,
+    set_preference_core,
 )
 from analytics_agent.observability.tracing import load_spans
 from tests.agents.conftest import LEVIS_SQL, FakeBigQuery
@@ -137,7 +138,7 @@ def test_describe_dataset_reports_scope_bounds_and_no_pii(deps: AgentDeps) -> No
     result = describe_dataset_core(env_for(deps))
 
     assert result["brand_scope"] == ["Calvin Klein", "Levi's"]
-    assert result["data_range"] == "2019-01-01 to 2026-11-25"
+    assert result["data_range"] == "2019-01-01 to 2026-11-25 (UTC)"
     assert {"email", "city"}.isdisjoint(result["tables"]["customers"]["columns"])
 
 
@@ -308,3 +309,57 @@ def test_finalize_answer_states_all_definitions_if_analyst_named_none(deps: Agen
 
     assert "Definitions used: **revenue**" in final
     assert "**churned customer**" in final
+
+
+def test_run_query_about_people_carries_the_privacy_note(deps: AgentDeps) -> None:
+    deps.bigquery.rows = [{"state": "Texas", "customers": 242}]  # type: ignore[attr-defined]
+
+    result = run_query_core(
+        env_for(deps),
+        "SELECT state, COUNT(DISTINCT customer_key) AS customers FROM customers GROUP BY state",
+        "customers by state",
+    )
+
+    assert "fewer than 5 customers" in result["privacy_note"]
+    assert "HAVING COUNT(DISTINCT customer_key) >= 5" in deps.bigquery.queries[0].sql  # type: ignore[attr-defined]
+
+
+def test_run_query_with_every_group_hidden_suggests_a_coarser_breakdown(deps: AgentDeps) -> None:
+    deps.bigquery.rows = []  # type: ignore[attr-defined]
+
+    result = run_query_core(
+        env_for(deps),
+        "SELECT age, COUNT(DISTINCT customer_key) AS customers FROM customers GROUP BY age",
+        "customers by age",
+    )
+
+    assert "coarser breakdown" in result["hint"]
+
+
+def test_set_preference_is_stored_for_the_user_and_can_be_cleared(deps: AgentDeps) -> None:
+    state: dict[str, Any] = {}
+
+    saved = set_preference_core(env_for(deps, state=state), "format", "bullets")
+    cleared = set_preference_core(env_for(deps, state=state), "format", "default")
+
+    assert saved["preferences"] == {"format": "bullets"}
+    assert cleared["preferences"] == {}
+    assert state["user:preferences"] == {}
+
+
+def test_set_preference_outside_the_closed_set_is_an_error(deps: AgentDeps) -> None:
+    result = set_preference_core(env_for(deps), "format", "whatever the user typed")
+
+    assert result["code"] == "UnknownPreferenceError"
+
+
+def test_set_metric_definition_default_restores_the_standard_definition(
+    deps: AgentDeps,
+) -> None:
+    state: dict[str, Any] = {}
+    set_metric_definition_core(env_for(deps, state=state), "revenue", "all items")
+
+    result = set_metric_definition_core(env_for(deps, state=state), "revenue", "default")
+
+    assert state["user:metric_overrides"] == {}
+    assert result["definition"].startswith("Sum of order_items.sale_price")
