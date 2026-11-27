@@ -739,6 +739,44 @@ def test_guard_rows_picked_by_customer_attributes_are_rejected(
         )
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT o.order_id FROM orders o JOIN customers c "
+        "ON c.customer_key = o.customer_key AND c.age = 33 AND c.state = 'Texas'",
+        "SELECT SUM(oi.sale_price) AS spend FROM order_items oi "
+        "JOIN customers c ON c.customer_key = oi.customer_key "
+        "GROUP BY oi.customer_key HAVING MAX(c.age) = 33",
+        "SELECT oi.sale_price FROM order_items oi "
+        "JOIN customers c ON c.customer_key = oi.customer_key "
+        "QUALIFY c.age = 33",
+        "SELECT oi.sale_price FROM order_items oi "
+        "JOIN customers c ON c.customer_key = oi.customer_key ORDER BY c.age",
+    ],
+    ids=["join-condition", "having", "qualify", "order-by"],
+)
+def test_guard_rows_picked_by_attributes_outside_where_are_rejected(
+    sql: str, manager_scope: AccessScope
+) -> None:
+    with pytest.raises(CustomerLevelDataError):
+        guard(sql, manager_scope)
+
+
+def test_guard_singling_out_in_a_join_condition_gets_a_minimum_group_size(
+    manager_scope: AccessScope,
+) -> None:
+    # The same filter as "singling-out-filter", moved from WHERE into the JOIN.
+    result = guard(
+        "SELECT SUM(oi.sale_price) AS spend FROM order_items oi "
+        "JOIN customers c ON c.customer_key = oi.customer_key "
+        "AND c.age = 33 AND c.state = 'Texas'",
+        manager_scope,
+    )
+
+    assert "HAVING COUNT(DISTINCT oi.customer_key) >= 5" in result.sql
+    assert result.min_group_size == 5
+
+
 def test_guard_product_only_query_has_no_group_size_rule(manager_scope: AccessScope) -> None:
     result = guard(
         "SELECT brand, AVG(retail_price) AS p FROM products GROUP BY brand", manager_scope

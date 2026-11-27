@@ -25,7 +25,7 @@ and the "definitions used" line never depend on the model following its prompt.
 | 3 | High-stakes oversight | Delete pauses for a human Yes/No on the exact list; soft delete with `/undo` | [reports/services.py](src/analytics_agent/reports/services.py), [agents/tools.py](src/analytics_agent/agents/tools.py) | §6.3 |
 | 4 | Continuous improvement | Per-user metric definitions and presentation preferences that persist; `/good` and `/bad` feedback in the trace. Learning pipelines are design only | [knowledge/preferences.py](src/analytics_agent/knowledge/preferences.py), [semantic/metrics.py](src/analytics_agent/semantic/metrics.py) | §6.4 |
 | 5 | Resilience | Bounded SQL self-correction, per-turn budgets and deadline, retries, model fallback, circuit breaker, typed errors; the CLI never shows a traceback | [resilience/](src/analytics_agent/resilience/), [agents/plugins.py](src/analytics_agent/agents/plugins.py), [agents/errors.py](src/analytics_agent/agents/errors.py) | §6.5 |
-| 6 | Quality assurance | 392 unit and runner tests, 19 BigQuery integration tests, 17 behavioural eval scenarios that check figures against reference queries | [tests/](tests/), [evals/](evals/) | §6.6 |
+| 6 | Quality assurance | 397 unit and runner tests, 19 BigQuery integration tests, 17 behavioural eval scenarios that check figures against reference queries | [tests/](tests/), [evals/](evals/) | §6.6 |
 | 7 | Observability | One trace per turn with the question, every step, the SQL, the analyst's finding, the answer and any error; metrics; a structured log | [observability/](src/analytics_agent/observability/) | §6.7 |
 | 8 | Persona without redeploy | [config/persona.md](config/persona.md), re-read when it changes. Versioning and the admin form are design only | [knowledge/persona.py](src/analytics_agent/knowledge/persona.py) | §6.8 |
 
@@ -262,7 +262,7 @@ Model names are configurable: `AGENT_MODEL`, `AGENT_FALLBACK_MODELS`.
 ## Tests and evals
 
 ```bash
-uv run pytest                    # 392 unit and runner-level tests, no network, no model calls
+uv run pytest                    # 397 unit and runner-level tests, no network, no model calls
 uv run pytest -m integration     # 19 tests against real BigQuery (needs ADC)
 uv run analytics-agent eval      # 17 behavioural scenarios against the real model
 uv run ruff check . && uv run mypy src

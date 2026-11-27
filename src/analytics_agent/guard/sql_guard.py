@@ -32,6 +32,7 @@ from analytics_agent.guard.lineage import (
     PersonLevels,
     customer_key_in_reach,
     derived_names,
+    filter_parts,
     is_aggregated,
     outer_selects,
     references,
@@ -326,8 +327,9 @@ class GuardSql(BaseService[GuardedQuery]):
                     raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
             # Rows per order or per customer, picked by who the customer is: the filter
             # itself tells the reader each row's age or state.
-            where = select.args.get("where")
-            if person_level and where is not None and references(where, person_names, ()):
+            if person_level and any(
+                references(part, person_names, ()) for part in filter_parts(select)
+            ):
                 raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
 
     # --- Rewrite -----------------------------------------------------------------------
@@ -335,8 +337,9 @@ class GuardSql(BaseService[GuardedQuery]):
     def apply_min_group_size(self, tree: exp.Expr) -> int:
         """k-anonymity for aggregates about people. Returns how many SELECTs it changed.
 
-        Any aggregating SELECT that uses a customer attribute (in its output, GROUP BY or
-        WHERE) gets `HAVING COUNT(DISTINCT customer_key) >= k`, so a group that describes
+        Any aggregating SELECT that uses a customer attribute (in its output, GROUP BY,
+        WHERE, JOIN condition, HAVING, QUALIFY or ORDER BY) gets
+        `HAVING COUNT(DISTINCT customer_key) >= k`, so a group that describes
         fewer than k customers is left out of the result. This is what makes "MAX(age)
         per line item" or "revenue of the one 33-year-old in Ohio" return nothing,
         whatever the query groups by. A SELECT that uses customer attributes but has no

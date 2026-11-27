@@ -14,9 +14,17 @@ PERSON_TABLES = frozenset({"customers", "orders", "order_items"})
 PERSON_ATTRIBUTES = ("age", "gender", "state", "country", "traffic_source", "signup_month")
 
 
+def filter_parts(select: exp.Select) -> list[exp.Expr]:
+    """Every clause of this SELECT that picks or orders rows: a condition on a customer
+    attribute works the same in WHERE, JOIN ... ON, HAVING, QUALIFY or ORDER BY."""
+    clauses = [select.args.get(name) for name in ("where", "having", "qualify", "order")]
+    conditions = [join.args.get("on") for join in select.args.get("joins") or []]
+    return [part for part in (*clauses, *conditions) if part is not None]
+
+
 def uses_names(select: exp.Select, names: set[str]) -> bool:
-    """True if this SELECT's own output, GROUP BY or WHERE mentions one of the names."""
-    parts = [*select.expressions, select.args.get("group"), select.args.get("where")]
+    """True if this SELECT's own output, GROUP BY or any filtering clause mentions a name."""
+    parts = [*select.expressions, select.args.get("group"), *filter_parts(select)]
     return any(part is not None and references(part, names, ()) for part in parts)
 
 
