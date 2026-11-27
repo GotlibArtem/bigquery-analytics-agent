@@ -162,6 +162,39 @@ you> Why are the users in Texas underspending in Q3 2026? And how does it compar
 │ What this data cannot explain: why fewer customers are active in Texas.                     │
 ```
 
+A report, as `apparel_manager` (abridged). The orchestrator asked for two analyses in one
+step and wrote the report from what came back; the five headings are fixed, and the
+combined growth is computed by the query tool, not by the model:
+
+```text
+you> create a report for Q1 including insights and actions items for Q2
+│ Executive summary                                                                          │
+│  • Total revenue reached $13,950.94 in Q1 2026, representing a 16.29% increase from Q4     │
+│    2025.                                                                                   │
+│  • Levi's led growth with a 43.29% surge in revenue driven by higher order volume and a    │
+│    larger average order value.                                                             │
+│  • Calvin Klein revenue grew by 5.46%, though its return rate rose significantly to 40.68%.│
+│ Key findings                                                                               │
+│  Brand         Revenue Q4 2025  Revenue Q1 2026  Growth   Return Rate Q4  Return Rate Q1   │
+│  Calvin Klein  $8,562.77        $9,029.89        +5.46%   28.13%          40.68%           │
+│  Levi's        $3,434.28        $4,921.05        +43.29%  33.33%          23.81%           │
+│  • Category Growth: Outerwear & Coats grew by $1,271.69 (+55.91%), Sweaters by $639.82     │
+│    (+95.20%), and Jeans by $583.53 (+29.43%).                                              │
+│ Drivers and comparisons                                                                    │
+│  • Return Rate Divergence: Levi's return rate improved from 33.33% to 23.81%, whereas      │
+│    Calvin Klein's increased from 28.13% to 40.68%.                                         │
+│ Action items                                                                               │
+│  • Investigate and address Calvin Klein returns: review product descriptions, sizing       │
+│    accuracy and quality control to mitigate the 40.68% return rate in Q2.                  │
+│  • Capitalize on seasonal category momentum: increase inventory and marketing allocation   │
+│    for Outerwear & Coats, Sweaters and Jeans ahead of Q2 demand.                           │
+│ Data notes                                                                                 │
+│  • Period: Q1 2026 compared with Q4 2025, UTC. Brands covered: Calvin Klein and Levi's.    │
+│ Definitions used: revenue: ...; orders: ...; average order value: ...; return rate: ...    │
+```
+
+A wide table is cut to the terminal width, so use a wide window for reports.
+
 Deleting reports, with the approval the model cannot give itself:
 
 ```text
