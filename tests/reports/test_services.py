@@ -16,12 +16,14 @@ from analytics_agent.reports.exceptions import (
     PlanChangedError,
     PlanExpiredError,
     PlanNotFoundError,
+    ReportNotFoundError,
 )
 from analytics_agent.reports.models import Entity, EntityKind, Report, ReportCriteria
 from analytics_agent.reports.repository import ReportRepository
 from analytics_agent.reports.services import (
     ConfirmReportDeletion,
     FindReports,
+    GetReport,
     PlanReportDeletion,
     SaveReport,
     UndoLastDeletion,
@@ -360,3 +362,32 @@ def test_one_repository_shared_by_threads_saves_every_report(repo: ReportReposit
 
     assert errors == []
     assert len(active_titles(repo)) == 8
+
+
+# --- Opening a report ------------------------------------------------------------------
+
+
+def test_get_report_returns_own_report_by_id_or_unique_prefix(repo: ReportRepository) -> None:
+    saved = save(repo, "Levi's revenue", body="Levi's made 5,652.31.")
+
+    by_id = GetReport(repo=repo, owner_id=OWNER, report_id=saved.id)()
+    by_prefix = GetReport(repo=repo, owner_id=OWNER, report_id=saved.id[:8])()
+
+    assert by_id.body == "Levi's made 5,652.31."
+    assert by_prefix.id == saved.id
+
+
+def test_get_report_of_another_user_is_not_found(repo: ReportRepository) -> None:
+    saved = save(repo, "Theirs", owner=OTHER)
+
+    with pytest.raises(ReportNotFoundError):
+        GetReport(repo=repo, owner_id=OWNER, report_id=saved.id)()
+
+
+def test_get_report_deleted_or_blank_id_is_not_found(repo: ReportRepository) -> None:
+    saved = save(repo, "Old")
+    confirm(repo, plan(repo, all_reports=True))
+
+    for report_id in (saved.id, "", "%"):
+        with pytest.raises(ReportNotFoundError):
+            GetReport(repo=repo, owner_id=OWNER, report_id=report_id)()

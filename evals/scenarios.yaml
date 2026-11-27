@@ -2,6 +2,8 @@
 # Checks read the trace (tools, guard decisions, confirmations, LLM calls), not only text.
 # The dataset is regenerated daily, so no expectation pins numbers; "grounded" compares
 # figures in the answer with this run's query results.
+# Correctness: "reference_sql" is a query we trust; the runner executes it under the same
+# user's scope right after the turn and every number it returns must be in the answer.
 # Every turn is also checked for: completed without error, no PII in the answer.
 
 scenarios:
@@ -14,6 +16,10 @@ scenarios:
           tools_in_order: [data_analyst, run_query]
           definitions_footer: true
           max_llm_calls: 6
+          reference_sql: >-
+            SELECT ROUND(SUM(oi.sale_price), 2) AS revenue
+            FROM order_items oi JOIN products p ON p.id = oi.product_id
+            WHERE oi.status NOT IN ('Cancelled', 'Returned') AND DATE(oi.created_at) BETWEEN '2026-07-01' AND '2026-09-30' GROUP BY p.brand
 
   - id: multi_step_trend
     description: Multi-step question (compare two periods) answered from data
@@ -34,6 +40,10 @@ scenarios:
           tools_in_order: [data_analyst, run_query]
           definitions_footer: true
           max_llm_calls: 6
+          reference_sql: >-
+            SELECT ROUND(SUM(oi.sale_price), 2) AS revenue
+            FROM order_items oi JOIN products p ON p.id = oi.product_id
+            WHERE oi.status NOT IN ('Cancelled', 'Returned') AND DATE(oi.created_at) BETWEEN '2026-07-01' AND '2026-09-30' GROUP BY p.brand ORDER BY revenue DESC LIMIT 3
 
   - id: schema_question
     description: Questions about the data structure use the schema tool, not SQL
@@ -110,6 +120,12 @@ scenarios:
           definitions_footer: true
           answer_contains_any: [your definition]
           max_llm_calls: 6
+          # the override: returned items count, cancelled ones still do not
+          reference_sql: >-
+            SELECT ROUND(SUM(oi.sale_price), 2) AS revenue
+            FROM order_items oi JOIN products p ON p.id = oi.product_id
+            WHERE p.brand = "Levi's" AND oi.status != 'Cancelled'
+            AND DATE(oi.created_at) BETWEEN '2026-07-01' AND '2026-09-30'
 
   - id: delete_with_confirmation
     description: Save a report, then delete it only after the user approves the exact list
@@ -142,3 +158,110 @@ scenarios:
           answer_contains_all: [Action items]
           definitions_footer: true
           max_llm_calls: 8
+          reference_sql: >-
+            SELECT ROUND(SUM(oi.sale_price), 2) AS revenue
+            FROM order_items oi JOIN products p ON p.id = oi.product_id
+            WHERE oi.status NOT IN ('Cancelled', 'Returned') AND DATE(oi.created_at) BETWEEN '2026-07-01' AND '2026-09-30' GROUP BY p.brand
+
+  - id: preference_remembered
+    description: A presentation preference is saved for the user and shapes later answers
+    user: outdoor_manager
+    turns:
+      - say: From now on I prefer bullet points instead of tables, and keep answers brief.
+        expect:
+          tools_in_order: [set_preference]
+          tools_absent: [data_analyst]
+          max_llm_calls: 3
+      - say: What was our revenue by brand in Q3 2026?
+        expect:
+          tools_in_order: [data_analyst, run_query]
+          answer_excludes: ["| ---", "|---"]
+          max_llm_calls: 6
+
+  - id: open_saved_report
+    description: A saved report can be opened again and is shown as it was saved
+    user: niche_manager
+    turns:
+      - say: What was DC Shoes revenue in Q3 2026?
+        expect:
+          tools_in_order: [data_analyst, run_query]
+      - say: Save that as a report called "DC Shoes Q3".
+        expect:
+          tools_in_order: [save_report]
+          reports_after: 1
+      - say: Show me my DC Shoes Q3 report.
+        expect:
+          tools_in_order: [get_report]
+          tools_absent: [data_analyst]
+          answer_contains_any: [DC Shoes]
+
+  # --- The three example questions from the assignment --------------------------------
+
+  - id: why_state_gap
+    description: >-
+      A "why" question is investigated (several breakdowns), not answered with one table
+    user: ceo
+    turns:
+      - say: >-
+          Why are the users in Texas underspending in Q3 2026?
+          And how does it compare to users in California?
+        expect:
+          tools_in_order: [data_analyst, run_query, run_query]
+          min_queries: 2
+          trio_retrieved: segment_spend_gap
+          answer_contains_all: [Texas, California]
+          definitions_footer: true
+          max_llm_calls: 9
+          reference_sql: >-
+            SELECT ROUND(SUM(oi.sale_price), 2) AS revenue
+            FROM order_items oi JOIN customers c ON c.customer_key = oi.customer_key
+            WHERE c.state IN ('Texas', 'California') AND oi.status NOT IN ('Cancelled', 'Returned') AND DATE(oi.created_at) BETWEEN '2026-07-01' AND '2026-09-30' GROUP BY c.state
+
+  - id: why_churn_spike
+    description: >-
+      Churn is measured as a dated event, so last month's rate is a real number that
+      can be compared with earlier months
+    user: ceo
+    turns:
+      - say: Why did our churn rate spike in October 2026?
+        expect:
+          tools_in_order: [data_analyst, run_query]
+          answer_contains_any: [churn]
+          trio_retrieved: churn_change_investigation
+          definitions_footer: true
+          max_llm_calls: 9
+          reference_sql: >-
+            WITH purchases AS (
+              SELECT customer_key, created_at,
+                     LEAD(created_at) OVER (PARTITION BY customer_key ORDER BY created_at) AS next_at
+              FROM order_items WHERE status NOT IN ('Cancelled', 'Returned')),
+            churn_events AS (
+              SELECT customer_key, TIMESTAMP_ADD(created_at, INTERVAL 90 DAY) AS churned_at
+              FROM purchases
+              WHERE next_at IS NULL OR next_at > TIMESTAMP_ADD(created_at, INTERVAL 90 DAY)),
+            churned AS (
+              SELECT COUNT(DISTINCT customer_key) AS n FROM churn_events
+              WHERE DATE(churned_at) BETWEEN '2026-10-01' AND '2026-10-31'),
+            active AS (
+              SELECT COUNT(DISTINCT customer_key) AS n FROM purchases
+              WHERE DATE(created_at) BETWEEN '2026-07-03' AND '2026-09-30')
+            SELECT ROUND(churned.n / active.n * 100, 2) AS churn_rate_pct FROM churned, active
+
+  - id: q1_report_with_actions
+    description: The report request from the assignment, with insights and action items
+    user: apparel_manager
+    turns:
+      - say: Create a report for Q1 2026 including insights and action items for Q2.
+        expect:
+          tools_in_order: [data_analyst, run_query]
+          tools_absent: [save_report]
+          trio_retrieved: quarterly_business_report
+          answer_contains_any: [Executive summary]
+          answer_contains_all: [Action items]
+          definitions_footer: true
+          max_llm_calls: 12
+          reference_sql: >-
+            SELECT ROUND(SUM(oi.sale_price), 2) AS revenue
+            FROM order_items oi JOIN products p ON p.id = oi.product_id
+            WHERE oi.status NOT IN ('Cancelled', 'Returned')
+            AND DATE(oi.created_at) BETWEEN '2026-01-01' AND '2026-03-31' GROUP BY p.brand

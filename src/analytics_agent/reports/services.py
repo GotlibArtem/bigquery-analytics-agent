@@ -22,6 +22,7 @@ from analytics_agent.reports.exceptions import (
     PlanChangedError,
     PlanExpiredError,
     PlanNotFoundError,
+    ReportNotFoundError,
 )
 from analytics_agent.reports.models import (
     DeletionPlan,
@@ -125,6 +126,24 @@ class FindReports(BaseService[tuple[ReportMatch, ...]]):
         return tuple(
             self.repo.find_matches(self.owner_id, self.session_id, self.criteria, self.limit)
         )
+
+
+@dataclass
+class GetReport(BaseService[Report]):
+    """One of the caller's own reports, by id or a unique prefix of it."""
+
+    repo: ReportRepository
+    owner_id: str
+    report_id: str
+
+    def act(self) -> Report:
+        wanted = self.report_id.strip()
+        matches = self.repo.find_owned(self.owner_id, wanted) if wanted else []
+        if len(matches) != 1:
+            raise ReportNotFoundError(
+                "No single report of yours has this id. Use find_reports to list them."
+            )
+        return matches[0]
 
 
 @dataclass

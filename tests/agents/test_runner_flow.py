@@ -1,10 +1,12 @@
 """The whole App through a real ADK Runner, with a scripted LLM instead of Gemini.
 
 Everything but the model is real: agents, AgentTool, plugins, session state, the ADK
-confirmation pause, tracing. Deterministic and quota-free, so these run in CI; the
+confirmation pause, tracing. Deterministic, with no model calls, so these run in CI; the
 behavioural evals in evals/ cover the same flows with a real model.
 """
 
+import asyncio
+import os
 from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 from typing import Any
@@ -22,9 +24,13 @@ from pydantic import Field
 from analytics_agent.agents.app import APP_NAME, AgentRuntime, build_app
 from analytics_agent.agents.chat import ChatSession
 from analytics_agent.agents.deps import AgentDeps
+from analytics_agent.agents.errors import TurnTimeoutError, UnexpectedTurnError
 from analytics_agent.agents.state import METRIC_OVERRIDES, ToolEnv, all_queries
 from analytics_agent.agents.tools import find_reports_core, run_query_core, save_report_core
+from analytics_agent.knowledge.golden_bucket import GoldenBucket
+from analytics_agent.knowledge.persona import PersonaStore
 from analytics_agent.observability.tracing import load_spans
+from analytics_agent.settings import PROJECT_ROOT
 from tests.agents.conftest import LEVIS_SQL, make_deps
 
 pytestmark = pytest.mark.asyncio
@@ -58,12 +64,13 @@ class ScriptedLlm(BaseLlm):
 
 
 def runtime_for(deps: AgentDeps, llm: ScriptedLlm) -> AgentRuntime:
-    runner = Runner(app=build_app(deps, model=llm), session_service=InMemorySessionService())
+    app = build_app(deps, model=llm)
+    runner = Runner(app=app, session_service=InMemorySessionService())
     # The production RunConfig shape: tools run on a thread pool.
     run_config = RunConfig(
         max_llm_calls=50, tool_thread_pool_config=ToolThreadPoolConfig(max_workers=4)
     )
-    return AgentRuntime(deps=deps, runner=runner, run_config=run_config)
+    return AgentRuntime.for_app(deps, app, runner, run_config)
 
 
 def spans(deps: AgentDeps, name: str) -> list[dict[str, Any]]:
@@ -310,3 +317,206 @@ async def test_metric_override_persists_into_the_users_next_session(deps: AgentD
     assert session is not None
     assert session.state[METRIC_OVERRIDES] == {"revenue": "All items sold"}
     assert 'user-defined for this user: "All items sold"' in llm.instructions["orchestrator"][-1]
+
+
+# --- Failures never reach the client as raw exceptions -------------------------------
+
+
+async def test_bug_inside_the_turn_becomes_a_typed_error_with_its_trace(deps: AgentDeps) -> None:
+    def broken(_: LlmRequest) -> types.Part:
+        raise RuntimeError("boom")
+
+    chat = ChatSession(runtime_for(deps, ScriptedLlm(scripts={"orchestrator": broken})), USER)
+
+    with pytest.raises(UnexpectedTurnError) as caught:
+        await chat.send("What was our revenue?")
+
+    assert "boom" not in str(caught.value)
+    [turn] = spans(deps, "turn")
+    assert caught.value.trace_id == turn["trace_id"]
+    assert turn["status"] == "error"
+    assert turn["attributes"]["error_class"] == "bug"
+
+
+async def test_turn_past_its_deadline_is_stopped_and_still_traced(tmp_path: Path) -> None:
+    deps = make_deps(tmp_path, turn_timeout_s=0.05)
+
+    class HangingAfterFirstStep(ScriptedLlm):
+        async def generate_content_async(
+            self, llm_request: LlmRequest, stream: bool = False
+        ) -> AsyncGenerator[LlmResponse, None]:
+            if self.instructions:  # the second call never returns
+                await asyncio.sleep(30)
+            async for response in super().generate_content_async(llm_request, stream):
+                yield response
+
+    llm = HangingAfterFirstStep(scripts={"orchestrator": [call("describe_dataset"), "never"]})
+
+    with pytest.raises(TurnTimeoutError):
+        await ChatSession(runtime_for(deps, llm), USER).send("What data do you have?")
+
+    [turn] = spans(deps, "turn")
+    assert turn["status"] == "error"
+    assert turn["attributes"]["error_class"] == "timeout"
+    deps.reports.close()
+
+
+# --- The trace shows the whole exchange ----------------------------------------------
+
+
+async def test_trace_keeps_the_answer_and_the_analysts_finding(deps: AgentDeps) -> None:
+    result = {
+        "status": "ok",
+        "finding": "Levi's revenue was 6,212.85.",
+        "metrics_used": ["revenue"],
+        "sql": LEVIS_SQL,
+    }
+    llm = ScriptedLlm(
+        scripts={
+            "orchestrator": [
+                call("data_analyst", question="Levi's revenue"),
+                "Levi's revenue was $6,212.85.",
+            ],
+            "data_analyst": [
+                call("run_query", sql=LEVIS_SQL, purpose="revenue"),
+                call("set_model_response", **result),
+            ],
+        }
+    )
+
+    await ChatSession(runtime_for(deps, llm), USER).send("What was Levi's revenue?")
+
+    [analyst] = spans(deps, "tool:data_analyst")
+    assert analyst["attributes"]["finding"] == "Levi's revenue was 6,212.85."
+    [output] = spans(deps, "output_guard")
+    assert output["attributes"]["answer"].startswith("Levi's revenue was $6,212.85.")
+
+
+async def test_progress_reports_the_steps_of_both_agents(deps: AgentDeps) -> None:
+    result = {"status": "ok", "finding": "Levi's revenue was 6,212.85.", "sql": LEVIS_SQL}
+    llm = ScriptedLlm(
+        scripts={
+            "orchestrator": [call("data_analyst", question="Levi's revenue"), "Done."],
+            "data_analyst": [
+                call("run_query", sql=LEVIS_SQL, purpose="total revenue"),
+                call("set_model_response", **result),
+            ],
+        }
+    )
+    seen: list[str] = []
+
+    await ChatSession(runtime_for(deps, llm), USER).send("Revenue?", on_progress=seen.append)
+
+    assert seen == ["Analysing: Levi's revenue", "Querying BigQuery: total revenue"]
+
+
+# --- Saved reports can be opened ------------------------------------------------------
+
+
+async def test_saved_report_is_opened_through_the_agent(deps: AgentDeps) -> None:
+    save_levis_report(deps)
+    env = ToolEnv(deps=deps, user_id=USER, session_id="any", invocation_id="t", state={})
+    [listed] = find_reports_core(env, None, False)["reports"]
+
+    def orchestrator(request: LlmRequest) -> types.Part:
+        last = request.contents[-1].parts[0]
+        if last.function_response is None:
+            return call("get_report", report_id=listed["report_id"])
+        return types.Part(text=f"Here it is: {last.function_response.response['body']}")
+
+    outcome = await ChatSession(
+        runtime_for(deps, ScriptedLlm(scripts={"orchestrator": orchestrator})), USER
+    ).send("Show me my Levi's report")
+
+    assert outcome.text.startswith("Here it is: Findings.")
+
+
+# --- Knowledge reaches the prompts: playbooks, persona, preferences -------------------
+
+
+async def test_analyst_gets_the_matching_playbook_and_the_retrieval_is_traced(
+    deps: AgentDeps,
+) -> None:
+    deps.golden = GoldenBucket.load(PROJECT_ROOT / "knowledge" / "golden_bucket")
+    result = {"status": "ok", "finding": "Churn was flat.", "sql": LEVIS_SQL}
+    llm = ScriptedLlm(
+        scripts={
+            "orchestrator": [
+                call("data_analyst", question="Why did our churn rate spike last month?"),
+                "Churn was flat.",
+            ],
+            "data_analyst": [
+                call("run_query", sql=LEVIS_SQL, purpose="churn"),
+                call("set_model_response", **result),
+            ],
+        }
+    )
+
+    await ChatSession(runtime_for(deps, llm), USER).send("Why did churn spike last month?")
+
+    assert all("[churn_change_investigation]" in text for text in llm.instructions["data_analyst"])
+    planning = llm.instructions["orchestrator"][0]
+    assert "[churn_change_investigation]" in planning
+    assert "LEAD(created_at)" not in planning  # the orchestrator gets the approach, no SQL
+    retrievals = spans(deps, "golden_bucket")  # once per agent run, not once per LLM call
+    assert [s["attributes"]["agent"] for s in retrievals] == ["orchestrator", "data_analyst"]
+    assert retrievals[1]["attributes"]["trios"][0] == "churn_change_investigation"
+
+
+async def test_persona_edit_changes_the_next_answers_instruction(
+    deps: AgentDeps, tmp_path: Path
+) -> None:
+    path = tmp_path / "persona.md"
+    path.write_text("Tone: formal.")
+    deps.persona = PersonaStore(path)
+    llm = ScriptedLlm(scripts={"orchestrator": ["One.", "Two."]})
+    chat = ChatSession(runtime_for(deps, llm), USER)
+
+    await chat.send("Hello")
+    path.write_text("Tone: upbeat, short sentences.")
+    os.utime(path, (1, 2_000_000_000))
+    await chat.send("Hello again")
+
+    first, second = llm.instructions["orchestrator"]
+    assert "Tone: formal." in first
+    assert "Tone: upbeat, short sentences." in second
+    assert "Tone: formal." not in second
+
+
+async def test_preference_follows_the_user_into_a_new_session(deps: AgentDeps) -> None:
+    llm = ScriptedLlm(
+        scripts={
+            "orchestrator": [
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name="set_preference", args={"name": "format", "value": "bullets"}
+                    )
+                ),
+                "Noted.",
+                "Here you go.",
+            ]
+        }
+    )
+    runtime = runtime_for(deps, llm)
+
+    await ChatSession(runtime, USER).send("I prefer bullet points")
+    await ChatSession(runtime, USER).send("What was our revenue?")  # a new session
+
+    assert "bullet points, not tables" in llm.instructions["orchestrator"][-1]
+
+
+async def test_refused_analysis_gets_no_definitions_footer(deps: AgentDeps) -> None:
+    refusal = {"status": "failed", "finding": "Columbia is outside the user's scope.", "sql": ""}
+    llm = ScriptedLlm(
+        scripts={
+            "orchestrator": [
+                call("data_analyst", question="Columbia revenue", metrics=["revenue"]),
+                "Columbia is outside your access.",
+            ],
+            "data_analyst": [call("set_model_response", **refusal)],
+        }
+    )
+
+    outcome = await ChatSession(runtime_for(deps, llm), USER).send("Show me Columbia's revenue")
+
+    assert outcome.text == "Columbia is outside your access."

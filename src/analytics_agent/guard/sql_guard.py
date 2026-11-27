@@ -27,6 +27,17 @@ from analytics_agent.guard.exceptions import (
     UnknownTableError,
     UnsupportedSqlError,
 )
+from analytics_agent.guard.lineage import (
+    KEY_COUNTERS,
+    PersonLevels,
+    customer_key_in_reach,
+    derived_names,
+    is_aggregated,
+    outer_selects,
+    references,
+    sources,
+    uses_names,
+)
 from analytics_agent.guard.logical_schema import FORBIDDEN_COLUMNS, LOGICAL_TABLES
 from analytics_agent.guard.scope_rewrite import (
     CTE_NAME_PATTERN,
@@ -50,18 +61,12 @@ WRITE_NODES: tuple[type[exp.Expr], ...] = (
 # Built-ins that reveal the caller's identity or reach models / keys / external systems.
 FORBIDDEN_FUNCTIONS: tuple[type[exp.Expr], ...] = (exp.SessionUser, exp.CurrentUser)
 FORBIDDEN_FUNCTION_PREFIXES = ("AI", "ML")
-KEY_COUNTERS: tuple[type[exp.Expr], ...] = (exp.Count, exp.ApproxDistinct)
-PER_PERSON_GROUP_KEYS = frozenset({"order_id"})  # an order belongs to one customer
-PERSON_TABLES = frozenset({"customers", "orders", "order_items"})
-CONTAINER_NODES: tuple[type[exp.Expr], ...] = (
-    exp.Struct,
-    exp.Array,
-    exp.ArrayAgg,
-    exp.GroupConcat,
-    exp.JSONFormat,
-    exp.Unnest,
-)
-PERSON_ATTRIBUTES = ("age", "gender", "state", "country", "traffic_source", "signup_month")
+CONTAINER_NODES: tuple[type[exp.Expr], ...] = (exp.Struct, exp.ArrayAgg, exp.JSONFormat)
+# Allowed only over literals (a list of dates to join against), never over columns.
+LITERAL_ONLY_NODES: tuple[type[exp.Expr], ...] = (exp.Array, exp.Unnest)
+# STRING_AGG may list product attributes ("categories of each brand"), read straight
+# from the products table and nothing else.
+LISTABLE_COLUMNS = frozenset({"brand", "category", "department"})
 CUSTOMER_LEVEL_HINT = (
     "Results may not list individual customers (re-identification risk). Aggregate them, "
     "e.g. COUNT(DISTINCT customer_key), or return only the measures of a ranking."
@@ -74,6 +79,7 @@ class GuardedQuery:
     brands: tuple[str, ...] | None  # value for @brands; None = unrestricted (no filter)
     tables: frozenset[str]  # logical tables the agent query reads
     row_limit: int  # rows to show; the SQL fetches one extra to detect truncation
+    min_group_size: int | None = None  # set when groups below this size were filtered out
 
 
 @dataclass(frozen=True)
@@ -88,6 +94,7 @@ class GuardSql(BaseService[GuardedQuery]):
     scope: AccessScope
     source_dataset: str
     max_rows: int
+    min_group_size: int = 5  # k: fewest distinct customers a group about people may have
 
     def get_validators(self) -> list[Callable[[], None]]:
         return [self.validate_max_rows]
@@ -108,6 +115,7 @@ class GuardSql(BaseService[GuardedQuery]):
         self.check_brand_scope(tree)
         self.check_row_values(tree, agent_ctes)
         self.check_customer_level(tree, agent_ctes)
+        thresholds = self.apply_min_group_size(tree)
         self.apply_row_limit(tree)
         self.graft_scoped_ctes(tree)
 
@@ -117,6 +125,7 @@ class GuardSql(BaseService[GuardedQuery]):
             brands=brands,
             tables=frozenset(tables),
             row_limit=self.max_rows,
+            min_group_size=self.min_group_size if thresholds else None,
         )
 
     # --- Parsing -----------------------------------------------------------------------
@@ -251,14 +260,30 @@ class GuardSql(BaseService[GuardedQuery]):
         """No whole rows or containers in a query.
 
         `SELECT c FROM customers c`, TO_JSON_STRING(row), STRUCT, ARRAY_AGG, STRING_AGG and
-        UNNEST can all carry columns past name-based checks, and an analytics answer
-        needs none of them.
+        UNNEST can all carry columns past name-based checks. Two uses analysts do need
+        stay open: arrays of literals (a list of months to join against) and STRING_AGG
+        over product attributes.
         """
+        refusal = UnsupportedSqlError(
+            "Arrays, structs and row serialization are not allowed, except arrays of "
+            "literal values and STRING_AGG over brand, category or department. "
+            "Return plain scalar columns and aggregates."
+        )
         if tree.find(*CONTAINER_NODES):
-            raise UnsupportedSqlError(
-                "Arrays, structs, STRING_AGG and row serialization are not allowed. "
-                "Return plain scalar columns and aggregates."
-            )
+            raise refusal
+        if any(node.find(exp.Column, exp.Select) for node in tree.find_all(*LITERAL_ONLY_NODES)):
+            raise refusal
+        # STRING_AGG is judged by where its SELECT reads from, not by column names: an
+        # alias can call anything "brand" (SELECT CAST(age AS STRING) AS brand ...).
+        for listing in tree.find_all(exp.GroupConcat):
+            select = listing.find_ancestor(exp.Select)
+            listed = {column.name.lower() for column in listing.find_all(exp.Column)}
+            if (
+                select is None
+                or not listed <= LISTABLE_COLUMNS
+                or not reads_only_products(select, agent_ctes)
+            ):
+                raise refusal
         row_names = {t.alias_or_name.lower() for t in tree.find_all(exp.Table)}
         row_names |= {q.alias.lower() for q in tree.find_all(exp.Subquery) if q.alias}
         row_names |= set(agent_ctes.names)
@@ -293,16 +318,55 @@ class GuardSql(BaseService[GuardedQuery]):
         levels = PersonLevels(tree, key_names)
         person_names = levels.person_names()
         for select in outer_selects(tree):
-            if group_columns(select) & key_names:
-                raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
             person_level = levels.is_person_level(select)
             for projection in select.expressions:
                 if references(projection, key_names, KEY_COUNTERS):
                     raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
                 if person_level and references(projection, person_names, ()):
                     raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
+            # Rows per order or per customer, picked by who the customer is: the filter
+            # itself tells the reader each row's age or state.
+            where = select.args.get("where")
+            if person_level and where is not None and references(where, person_names, ()):
+                raise CustomerLevelDataError(CUSTOMER_LEVEL_HINT)
 
     # --- Rewrite -----------------------------------------------------------------------
+
+    def apply_min_group_size(self, tree: exp.Expr) -> int:
+        """k-anonymity for aggregates about people. Returns how many SELECTs it changed.
+
+        Any aggregating SELECT that uses a customer attribute (in its output, GROUP BY or
+        WHERE) gets `HAVING COUNT(DISTINCT customer_key) >= k`, so a group that describes
+        fewer than k customers is left out of the result. This is what makes "MAX(age)
+        per line item" or "revenue of the one 33-year-old in Ohio" return nothing,
+        whatever the query groups by. A SELECT that uses customer attributes but has no
+        customer_key within reach is refused: there the group size cannot be known.
+        Production enforces the same rule in the engine (aggregation threshold policy).
+        """
+        key_names = derived_names(tree, {"customer_key"})
+        person_names = PersonLevels(tree, key_names).person_names()
+        ctes = {cte.alias.lower(): cte.this for cte in tree.find_all(exp.CTE)}
+        changed = 0
+        for select in list(tree.find_all(exp.Select)):
+            if not is_aggregated(select) or not uses_names(select, person_names):
+                continue
+            key = customer_key_in_reach(select, key_names, ctes)
+            if key is None:
+                raise CustomerLevelDataError(
+                    "A query that groups or filters by customer attributes must read "
+                    "customer_key in the same SELECT (join customers, or keep customer_key "
+                    f"in the CTE it reads), so groups of fewer than {self.min_group_size} "
+                    "customers can be left out."
+                )
+            threshold = exp.GTE(
+                this=exp.Count(this=exp.Distinct(expressions=[key])),
+                expression=exp.Literal.number(self.min_group_size),
+            )
+            having = select.args.get("having")
+            condition = threshold if having is None else exp.and_(having.this, threshold)
+            select.set("having", exp.Having(this=condition))
+            changed += 1
+        return changed
 
     def apply_row_limit(self, tree: exp.Expr) -> None:
         cap = self.max_rows + 1
@@ -352,144 +416,14 @@ def is_brand_column(node: exp.Expr | None) -> bool:
     return isinstance(node, exp.Column) and node.name.lower() == "brand"
 
 
-def outer_selects(tree: exp.Expr) -> list[exp.Select]:
-    """The SELECTs that produce the result rows. Unknown shapes fail closed."""
-    if isinstance(tree, exp.Select):
-        return [tree]
-    if isinstance(tree, exp.SetOperation):
-        return outer_selects(tree.this) + outer_selects(tree.expression)
-    if isinstance(tree, exp.Subquery):
-        return outer_selects(tree.this)
-    raise UnsupportedSqlError("Unsupported query shape. Write a plain SELECT.")
-
-
-def derived_names(tree: exp.Expr, seeds: set[str]) -> set[str]:
-    """Output names computed from the key columns, to a fixpoint across all SELECTs.
-
-    Any expression over the key, except a distinct count, is still a key.
-    """
-    names = set(seeds)
-    selects = list(tree.find_all(exp.Select))
-    changed = True
-    while changed:
-        changed = False
-        for select in selects:
-            for projection in select.expressions:
-                name = projection.alias_or_name.lower()
-                if name and name not in names and references(projection, names, KEY_COUNTERS):
-                    names.add(name)
-                    changed = True
-    return names
-
-
-def group_columns(select: exp.Select) -> set[str]:
-    """Column names in GROUP BY, with ordinals (GROUP BY 1) resolved to the projection."""
-    group = select.args.get("group")
-    if not group:
-        return set()
-    names: set[str] = set()
-    for item in group.expressions:
-        if isinstance(item, exp.Literal) and item.is_int:
-            index = int(item.this) - 1
-            if 0 <= index < len(select.expressions):
-                item = select.expressions[index]
-        names |= {column.name.lower() for column in item.find_all(exp.Column)}
-    return names
-
-
-class PersonLevels:
-    """Which SELECTs still have one row per customer (or per order, or finer)."""
-
-    def __init__(self, tree: exp.Expr, key_names: set[str]) -> None:
-        self.tree = tree
-        self.per_person_keys = key_names | PER_PERSON_GROUP_KEYS
-        self.ctes = {cte.alias.lower(): cte.this for cte in tree.find_all(exp.CTE)}
-        self.cache: dict[int, bool] = {}
-
-    def collapses(self, select: exp.Select) -> bool:
-        """Aggregated, and not merely grouped per customer or per order."""
-        return is_aggregated(select) and not (group_columns(select) & self.per_person_keys)
-
-    def is_person_level(self, node: exp.Expr | None) -> bool:
-        if isinstance(node, exp.Subquery):
-            return self.is_person_level(node.this)
-        if isinstance(node, exp.SetOperation):
-            return self.is_person_level(node.this) or self.is_person_level(node.expression)
-        if not isinstance(node, exp.Select):
-            return False
-        if id(node) not in self.cache:
-            self.cache[id(node)] = False  # recursive CTEs: assume not, then compute
-            self.cache[id(node)] = not self.collapses(node) and (
-                any(self.source_is_person_level(source) for source in sources(node))
-                or any(
-                    self.is_person_level(nested)
-                    for projection in node.expressions
-                    for nested in projection.find_all(exp.Select)
-                )
-            )
-        return self.cache[id(node)]
-
-    def source_is_person_level(self, source: exp.Expr) -> bool:
-        if isinstance(source, exp.Table):
-            name = source.name.lower()
-            if name in self.ctes:
-                return self.is_person_level(self.ctes[name])
-            return name in PERSON_TABLES
-        return self.is_person_level(source)
-
-    def person_names(self) -> set[str]:
-        """Person attributes and the output names derived from them at person level."""
-        names = set(PERSON_ATTRIBUTES)
-        selects = [s for s in self.tree.find_all(exp.Select) if self.is_person_level(s)]
-        changed = True
-        while changed:
-            changed = False
-            for select in selects:
-                for projection in select.expressions:
-                    name = projection.alias_or_name.lower()
-                    if name and name not in names and references(projection, names, ()):
-                        names.add(name)
-                        changed = True
-        return names
-
-
-def sources(select: exp.Select) -> list[exp.Expr]:
-    """Tables and subqueries in this SELECT's own FROM and JOINs."""
-    found: list[exp.Expr] = []
-    from_clause = select.args.get("from_") or select.args.get("from")
-    if from_clause is not None:
-        found.append(from_clause.this)
-    found.extend(join.this for join in select.args.get("joins") or [])
-    return found
-
-
-def references(expr: exp.Expr, names: set[str], allowed: tuple[type[exp.Expr], ...]) -> bool:
-    """True if expr uses one of names outside an `allowed` wrapper (e.g. COUNT)."""
-    for column in expr.find_all(exp.Column):
-        if column.name.lower() in names and not wrapped_by(column, expr, allowed):
-            return True
-    return False
-
-
-def wrapped_by(node: exp.Expr, root: exp.Expr, wrappers: tuple[type[exp.Expr], ...]) -> bool:
-    current = node.parent
-    while current is not None:
-        if isinstance(current, wrappers):
-            return True
-        if current is root:
-            return False
-        current = current.parent
-    return False
-
-
-def is_aggregated(select: exp.Select) -> bool:
-    """GROUP BY, or an aggregate that collapses rows (window functions do not)."""
-    if select.args.get("group"):
-        return True
-    return any(
-        not wrapped_by(agg, projection, (exp.Window,))
-        for projection in select.expressions
-        for agg in projection.find_all(exp.AggFunc)
+def reads_only_products(select: exp.Select, agent_ctes: AgentCtes) -> bool:
+    """True if every source of this SELECT is the logical products table itself."""
+    own = sources(select)
+    return bool(own) and all(
+        isinstance(source, exp.Table)
+        and source.name.lower() == "products"
+        and source.name.lower() not in agent_ctes.names
+        for source in own
     )
 
 

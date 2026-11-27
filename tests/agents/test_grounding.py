@@ -111,3 +111,44 @@ def test_change_between_same_column_of_two_queries_is_grounded() -> None:
     ]
 
     assert ungrounded_figures("Columbia grew 11.8% and The North Face 144.1%.", queries) == []
+
+
+def test_gap_between_two_rows_is_grounded_even_when_later_queries_reuse_the_column() -> None:
+    # An investigation: the first query sizes the gap, the breakdowns that follow return
+    # many more "revenue" values. The pooled column is then too large to pair up.
+    sizing = {"numbers": {"revenue": [27958.62, 23109.48]}}
+    breakdown = {"numbers": {"revenue": [float(n) for n in range(100, 180)]}}
+
+    flagged = ungrounded_figures(
+        "California is ahead by $4,849.14 (17.3% less in Texas).", [sizing, breakdown]
+    )
+
+    assert flagged == []
+
+
+def test_change_between_column_totals_and_a_two_row_sum_are_grounded() -> None:
+    # Two brands, two quarters: the total's growth and a category across both brands.
+    result = {"numbers": {"q2_revenue": [7998.66, 3526.57], "q3_revenue": [8926.72, 8813.94]}}
+
+    flagged = ungrounded_figures(
+        "Total revenue reached $17,740.66, up 53.93% ($6,215.43); Q2 was $11,525.23. "
+        "The two Q3 figures together: $17,740.66.",
+        [result],
+    )
+
+    assert flagged == []
+
+
+def test_sum_of_two_rows_is_grounded_only_when_it_is_exact() -> None:
+    result = {"numbers": {"revenue": [4231.04, 4602.21, 120.0]}}
+
+    assert ungrounded_figures("Together they made $8,833.25.", [result]) == []
+    assert ungrounded_figures("Together they made $8,841.59.", [result]) == ["$8,841.59"]
+
+
+def test_a_figure_no_simple_derivation_explains_is_still_flagged() -> None:
+    result = {"numbers": {"q2_revenue": [7998.66, 3526.57], "q3_revenue": [8926.72, 8813.94]}}
+
+    assert ungrounded_figures("Revenue will reach $25,000.00 next quarter.", [result]) == [
+        "$25,000.00"
+    ]

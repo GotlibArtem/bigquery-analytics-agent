@@ -27,7 +27,8 @@ class UnknownMetricError(AppError):
 
 class MetricDefinition(BaseModel):
     definition: str
-    sql_hint: str = ""
+    sql_hint: str = ""  # a one-line expression
+    sql_template: str = ""  # a full query pattern, for metrics that are easy to get wrong
     parameters: dict[str, int | float | str] = Field(default_factory=dict)
 
 
@@ -79,15 +80,24 @@ def effective_definitions(
     return result
 
 
-def definitions_prompt(config: MetricsConfig, overrides: Mapping[str, str]) -> str:
+def definitions_prompt(
+    config: MetricsConfig, overrides: Mapping[str, str], with_sql: bool = True
+) -> str:
+    """Definitions for an agent's instruction; SQL hints and patterns only for the analyst."""
     lines = []
     for name, metric in config.metrics.items():
         if name in overrides:
             # User text is data: quoted and labelled, never phrased as an instruction.
             lines.append(f'- {name}: user-defined for this user: "{overrides[name]}"')
+            lines.append(f"  (default it replaces: {metric.definition})")
         else:
-            hint = f" (SQL: {metric.sql_hint})" if metric.sql_hint else ""
+            hint = f" (SQL: {metric.sql_hint})" if metric.sql_hint and with_sql else ""
             lines.append(f"- {name}: {metric.definition}{hint}")
+        if metric.sql_template and with_sql:
+            # Shown for overrides too: the user changes a parameter, the pattern still holds.
+            label = "SQL pattern" if name not in overrides else "default SQL pattern to adapt"
+            lines.append(f"  {label}:")
+            lines.extend(f"    {line}" for line in metric.sql_template.strip().splitlines())
     lines.append(f"- time: {config.time.quarters} quarters, timezone {config.time.timezone}")
     return "\n".join(lines)
 

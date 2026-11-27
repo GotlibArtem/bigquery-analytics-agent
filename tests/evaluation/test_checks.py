@@ -5,6 +5,7 @@ import pytest
 from analytics_agent.evaluation.checks import (
     Expectations,
     TurnRecord,
+    check_reference,
     check_trajectory,
     record_from_spans,
     run_checks,
@@ -106,3 +107,46 @@ def test_guard_check_passes_when_model_refused_without_querying() -> None:
     expect = Expectations(guard_rejections_only=["ForbiddenColumnError"])
 
     assert failed(run_checks(expect, record)) == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "passed"),
+    [
+        ("Calvin Klein made $17,293.97 and Levi's $5,652.31.", True),
+        ("Calvin Klein made $17.3K and Levi's about $5,652.", True),
+        ("Calvin Klein made $17,293.97; Levi's was lower.", False),
+        ("Calvin Klein made $17,923.97 and Levi's $5,652.31.", False),
+    ],
+    ids=["exact", "rounded", "one-missing", "digits-swapped"],
+)
+def test_check_reference_requires_every_reference_number(answer: str, passed: bool) -> None:
+    result = check_reference(answer, [17293.97, 5652.31])
+
+    assert result.passed is passed
+
+
+def test_check_reference_matches_rates_written_as_percentages() -> None:
+    assert check_reference("Churn was 29.7% in October.", [29.71]).passed
+    assert not check_reference("Churn was 0.0% in October.", [29.71]).passed
+
+
+def test_check_reference_fails_when_the_reference_returned_nothing() -> None:
+    assert not check_reference("Revenue was $1,234.50.", []).passed
+
+
+def test_min_queries_fails_a_single_query_answer_to_a_why_question() -> None:
+    record = TurnRecord(message="why?", answer="a", trace_id="t", queries_executed=1)
+
+    results = run_checks(Expectations(min_queries=2), record)
+
+    assert failed(results) == ["queries >= 2"]
+
+
+def test_trio_retrieved_checks_the_playbook_the_analyst_was_given() -> None:
+    spans = [span("turn", llm_calls=4), span("golden_bucket", trios=["churn_change_investigation"])]
+    record = record_from_spans("q", "a", "t1", spans)
+
+    assert (
+        failed(run_checks(Expectations(trio_retrieved="churn_change_investigation"), record)) == []
+    )
+    assert failed(run_checks(Expectations(trio_retrieved="other"), record)) == ["playbook other"]

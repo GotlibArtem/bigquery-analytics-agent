@@ -17,16 +17,18 @@ from analytics_agent.agents.app import AgentRuntime, build_runtime
 from analytics_agent.agents.chat import ChatSession, TurnOutcome
 from analytics_agent.agents.deps import AgentDeps
 from analytics_agent.agents.errors import ModelUnavailableError
-from analytics_agent.agents.state import ToolEnv
+from analytics_agent.agents.state import ToolEnv, numeric_columns
 from analytics_agent.agents.tools import find_reports_core
 from analytics_agent.evaluation.checks import (
     CheckResult,
     Expectations,
     TurnRecord,
+    check_reference,
     record_from_spans,
     run_checks,
 )
 from analytics_agent.exceptions import AppError
+from analytics_agent.guard.sql_guard import GuardSql
 from analytics_agent.observability.tracing import load_trace
 from analytics_agent.settings import PROJECT_ROOT, Settings
 
@@ -90,23 +92,35 @@ def load_scenarios(path: Path = SCENARIOS_PATH, only: str | None = None) -> list
     return [s for s in scenarios if wanted is None or s.id in wanted]
 
 
-def isolated_settings(settings: Settings) -> Settings:
-    shutil.rmtree(WORK_DIR, ignore_errors=True)
-    WORK_DIR.mkdir(parents=True)
+def isolated_settings(settings: Settings, run: str) -> Settings:
+    """Own sessions, user state, reports and trace for one scenario run.
+
+    Scenarios share users (two of them are the apparel manager), and `user:` state such
+    as a metric override outlives a session by design. Without this, one scenario's
+    override changes the numbers of the next.
+    """
+    directory = WORK_DIR / run
+    directory.mkdir(parents=True)
     return settings.model_copy(
-        update={"db_path": WORK_DIR / "agent.sqlite", "trace_path": WORK_DIR / "traces.jsonl"}
+        update={
+            "db_path": directory / "agent.sqlite",
+            "trace_path": directory / "traces.jsonl",
+            "log_path": WORK_DIR / "agent.log",
+        }
     )
 
 
 async def run_all(
     settings: Settings, only: str | None = None, runs: int = 1
 ) -> list[ScenarioResult]:
-    runtime = build_runtime(isolated_settings(settings))
+    shutil.rmtree(WORK_DIR, ignore_errors=True)
     results = []
     for scenario in load_scenarios(only=only):
         result = ScenarioResult(scenario)
-        for _ in range(runs):
+        for number in range(runs):
+            runtime = build_runtime(isolated_settings(settings, f"{scenario.id}-{number + 1}"))
             result.runs.append(await run_once(runtime, scenario))
+            runtime.deps.reports.close()
         results.append(result)
     return results
 
@@ -126,12 +140,35 @@ async def run_once(runtime: AgentRuntime, scenario: Scenario) -> list[TurnResult
                     f"{count} saved",
                 )
             )
+        if turn.expect.reference_sql:
+            checks.append(reference_check(runtime.deps, scenario.user, turn, record))
         turns.append(TurnResult(record, checks))
     return turns
 
 
+def reference_check(deps: AgentDeps, user_id: str, turn: Turn, record: TurnRecord) -> CheckResult:
+    try:
+        values = reference_values(deps, user_id, turn.expect.reference_sql or "")
+    except AppError as exc:
+        return CheckResult("matches reference query", False, f"reference failed: {exc.code}")
+    return check_reference(record.answer, values)
+
+
+def reference_values(deps: AgentDeps, user_id: str, sql: str) -> list[float]:
+    """Run a reference query the way the agent's own queries run: same guard, same scope."""
+    guarded = GuardSql(
+        sql=sql,
+        scope=deps.access.scope_for(user_id),
+        source_dataset=deps.settings.source_dataset,
+        max_rows=deps.settings.max_result_rows,
+    )()
+    result = deps.bigquery.run(guarded, labels={"user_id": user_id, "trace_id": "eval-reference"})
+    columns = numeric_columns(result.columns, result.rows)
+    return [value for column in columns.values() for value in column]
+
+
 async def play_turn(chat: ChatSession, turn: Turn) -> TurnRecord:
-    """Play one turn. If the model provider is unavailable (free-tier rate limits, 503),
+    """Play one turn. If the model provider is unavailable (rate limits, 503),
     wait and send the message again once, as a user would; the retry is reported."""
     record = await attempt_turn(chat, turn)
     if record.error == ModelUnavailableError.__name__:

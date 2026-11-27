@@ -1,0 +1,32 @@
+id: product_performance_comparison
+question: Compare the performance of product X and product Y, and why do they perform differently?
+also_asked:
+  - What are our best selling products?
+  - Which products perform best and worst?
+  - Why does one product sell better than another?
+intent: [product performance, product comparison, top products]
+approach: |
+  1. One row per product: units sold, revenue, average selling price versus list price
+     (discounting), margin (sale price minus cost), return rate.
+  2. A difference in revenue comes from units, price or returns: say which.
+  3. If asked why, compare who buys each product (channel, age band) and when (by month).
+sql_template: |
+  SELECT p.name,
+         p.category,
+         COUNT(*) AS units_ordered,
+         ROUND(SUM(IF(oi.status NOT IN ('Cancelled', 'Returned'), oi.sale_price, 0)), 2) AS revenue,
+         ROUND(AVG(oi.sale_price), 2) AS average_selling_price,
+         ROUND(AVG(p.retail_price), 2) AS list_price,
+         ROUND(SUM(IF(oi.status NOT IN ('Cancelled', 'Returned'), oi.sale_price - p.cost, 0)), 2)
+           AS gross_margin,
+         ROUND(SAFE_DIVIDE(COUNTIF(oi.status = 'Returned'),
+                           COUNTIF(oi.status IN ('Complete', 'Returned'))) * 100, 2) AS return_rate_pct
+  FROM order_items oi
+  JOIN products p ON p.id = oi.product_id
+  WHERE DATE(oi.created_at) BETWEEN '2026-07-01' AND '2026-09-30'
+  GROUP BY p.name, p.category
+  ORDER BY revenue DESC
+  LIMIT 10
+metric_definitions: [revenue, return_rate]
+provenance: {source: human, author: analytics_team, quality: 0.9}
+schema_version: 1

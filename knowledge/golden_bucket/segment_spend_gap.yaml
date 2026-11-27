@@ -1,0 +1,33 @@
+id: segment_spend_gap
+question: Why are the users in state X underspending, and how does it compare to users in state Y?
+also_asked:
+  - Why do customers in one region spend less than in another?
+  - Compare customer spending between two states
+  - Why is one customer segment underperforming another?
+intent: [segment comparison, spend gap, state, driver analysis]
+approach: |
+  1. Size the gap and split volume from value: revenue, active customers, orders, average
+     order value, revenue per customer, orders per customer, for both segments.
+     "Underspending" is often fewer customers, not lower spend per customer: say which.
+  2. Product mix: revenue share by category in each segment.
+  3. Customer mix: share of customers by acquisition channel and by age band.
+  4. Returns: return rate in each segment.
+  Rank the drivers by how much of the gap they explain; say what made no difference.
+sql_template: |
+  SELECT c.state,
+         ROUND(SUM(oi.sale_price), 2) AS revenue,
+         COUNT(DISTINCT oi.customer_key) AS active_customers,
+         COUNT(DISTINCT oi.order_id) AS orders,
+         ROUND(SUM(oi.sale_price) / COUNT(DISTINCT oi.order_id), 2) AS average_order_value,
+         ROUND(SUM(oi.sale_price) / COUNT(DISTINCT oi.customer_key), 2) AS revenue_per_customer,
+         ROUND(COUNT(DISTINCT oi.order_id) / COUNT(DISTINCT oi.customer_key), 2) AS orders_per_customer
+  FROM order_items oi
+  JOIN customers c ON c.customer_key = oi.customer_key
+  WHERE c.state IN ('Texas', 'California')
+    AND oi.status NOT IN ('Cancelled', 'Returned')
+    AND DATE(oi.created_at) BETWEEN '2026-07-01' AND '2026-09-30'
+  GROUP BY c.state
+  ORDER BY revenue DESC
+metric_definitions: [revenue, orders, average_order_value, active_customer]
+provenance: {source: human, author: analytics_team, quality: 0.93}
+schema_version: 1

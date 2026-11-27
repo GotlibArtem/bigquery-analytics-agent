@@ -64,3 +64,27 @@ def test_definitions_footer_marks_user_definition(config: MetricsConfig) -> None
 
 def test_definitions_footer_empty_when_no_metric_used(config: MetricsConfig) -> None:
     assert definitions_footer(config, {}, []) == ""
+
+
+def test_definitions_prompt_gives_the_churn_query_pattern(config: MetricsConfig) -> None:
+    prompt = definitions_prompt(config, {})
+
+    assert "- churn_rate: Churned customers in the period divided by" in prompt
+    assert "LEAD(created_at) OVER (PARTITION BY customer_key" in prompt
+
+
+def test_definitions_prompt_keeps_the_pattern_for_an_overridden_metric(
+    config: MetricsConfig,
+) -> None:
+    prompt = definitions_prompt(config, {"churned_customer": "no purchase in 60 days"})
+
+    assert '- churned_customer: user-defined for this user: "no purchase in 60 days"' in prompt
+    assert "default SQL pattern to adapt:" in prompt
+
+
+def test_orders_and_average_order_value_share_the_revenue_exclusions(
+    config: MetricsConfig,
+) -> None:
+    # 150 orders next to an AOV computed over 127 of them is how a report contradicts itself.
+    assert "not Cancelled or Returned" in config.metrics["orders"].definition
+    assert "NOT IN ('Cancelled', 'Returned')" in config.metrics["orders"].sql_hint

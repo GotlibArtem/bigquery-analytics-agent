@@ -1,0 +1,44 @@
+id: churn_change_investigation
+question: Why did our churn rate spike last month?
+also_asked:
+  - Why are we losing more customers than before?
+  - What is driving customer churn?
+  - Did churn increase and which customers are churning?
+intent: [churn, churn rate, retention, driver analysis]
+approach: |
+  1. Check the premise first: monthly churn rate for the last 6 months (churn_rate
+     definition). A rise in churned customers with a flat rate is growth, not a spike.
+  2. If the rate did move, split the month's churned customers by acquisition channel
+     (traffic_source) and compare the mix with the month before.
+  3. Split by tenure (signup_month: new versus long-standing customers).
+  4. Split by the category of the last purchase before churning.
+  Report the rate trend, the segment whose share changed most, and what stayed flat.
+sql_template: |
+  WITH purchases AS (
+    SELECT customer_key, created_at,
+           LEAD(created_at) OVER (PARTITION BY customer_key ORDER BY created_at) AS next_purchase_at
+    FROM order_items
+    WHERE status NOT IN ('Cancelled', 'Returned')
+  ),
+  churn_events AS (
+    SELECT customer_key, TIMESTAMP_ADD(created_at, INTERVAL 90 DAY) AS churned_at
+    FROM purchases
+    WHERE (next_purchase_at IS NULL
+           OR next_purchase_at > TIMESTAMP_ADD(created_at, INTERVAL 90 DAY))
+      AND TIMESTAMP_ADD(created_at, INTERVAL 90 DAY) <= CURRENT_TIMESTAMP()
+  )
+  SELECT c.traffic_source,
+         COUNT(DISTINCT e.customer_key) AS churned_customers,
+         ROUND(100 * COUNT(DISTINCT e.customer_key) / SUM(COUNT(DISTINCT e.customer_key)) OVER (), 2)
+           AS share_pct
+  FROM churn_events e
+  JOIN customers c ON c.customer_key = e.customer_key
+  WHERE DATE(e.churned_at) BETWEEN '2026-10-01' AND '2026-10-31'
+  GROUP BY c.traffic_source
+  ORDER BY churned_customers DESC
+metric_definitions: [churn_rate, churned_customer]
+report_excerpt: >-
+  State whether the rate or only the volume moved, then name the one segment that explains
+  most of the change and what retention action follows from it.
+provenance: {source: human, author: analytics_team, quality: 0.95}
+schema_version: 1

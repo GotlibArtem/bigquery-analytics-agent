@@ -1,0 +1,35 @@
+id: top_customers_by_spend
+question: Who are our top customers by total spend?
+also_asked:
+  - How much do our best customers spend?
+  - How concentrated is revenue among top customers?
+  - Customer spend ranking
+intent: [customer behavior, top customers, total spend, concentration]
+approach: |
+  1. Customers are never identified: rank them and show each rank's spend and orders.
+  2. Add what the ranking means for the business: the top customers' share of total
+     revenue, so the reader sees whether revenue is concentrated.
+  3. Do not describe who the top customers are (age, state): that would single them out.
+sql_template: |
+  WITH customer_spend AS (
+    SELECT customer_key, SUM(sale_price) AS spend, COUNT(DISTINCT order_id) AS orders
+    FROM order_items
+    WHERE status NOT IN ('Cancelled', 'Returned')
+    GROUP BY customer_key
+  ),
+  ranked AS (
+    SELECT spend, orders,
+           ROW_NUMBER() OVER (ORDER BY spend DESC) AS customer_rank,
+           SUM(spend) OVER () AS total_revenue
+    FROM customer_spend
+  )
+  SELECT customer_rank,
+         ROUND(spend, 2) AS spend,
+         orders,
+         ROUND(100 * spend / total_revenue, 2) AS share_of_revenue_pct
+  FROM ranked
+  WHERE customer_rank <= 10
+  ORDER BY customer_rank
+metric_definitions: [revenue]
+provenance: {source: human, author: analytics_team, quality: 0.92}
+schema_version: 1

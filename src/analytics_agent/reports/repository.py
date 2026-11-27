@@ -155,6 +155,16 @@ class ReportRepository:
         return self.to_reports([row])[0] if row else None
 
     @locked
+    def find_owned(self, owner_id: str, id_prefix: str) -> list[Report]:
+        """The owner's active reports whose id starts with the prefix (a full id is one)."""
+        rows = self.conn.execute(
+            f"SELECT {REPORT_COLUMNS} FROM reports r WHERE r.owner_id = ?"
+            " AND r.deleted_at IS NULL AND r.id LIKE ? ESCAPE '\\' ORDER BY r.created_at DESC",
+            (owner_id, f"{escape_like(id_prefix)}%"),
+        ).fetchall()
+        return self.to_reports(rows)
+
+    @locked
     def find_matches(
         self,
         owner_id: str,

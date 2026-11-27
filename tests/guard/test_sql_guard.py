@@ -560,8 +560,33 @@ def test_guard_aggregates_over_people_are_allowed(sql: str, manager_scope: Acces
         "UNNEST(t.arr) AS k",
         "SELECT ARRAY_AGG(STRUCT(age, state, gender)) AS people FROM customers",
         "SELECT STRING_AGG(CAST(age AS STRING), ',') AS ages FROM customers",
+        "SELECT STRING_AGG(brand) AS keys FROM (SELECT customer_key AS brand FROM customers)",
+        "SELECT STRING_AGG(CAST(order_id AS STRING)) AS ids FROM orders",
+        "SELECT STRING_AGG(brand) AS ages FROM (SELECT CAST(age AS STRING) AS brand "
+        "FROM customers)",
+        "WITH t AS (SELECT CONCAT(state, '/', gender) AS category FROM customers) "
+        "SELECT STRING_AGG(category) AS people FROM t",
+        "SELECT STRING_AGG(p.brand) AS b FROM products p JOIN order_items oi "
+        "ON oi.product_id = p.id GROUP BY oi.id",
+        "SELECT x FROM UNNEST([(SELECT MAX(age) FROM customers)]) AS x",
+        "SELECT x FROM customers c, UNNEST([c.age]) AS x",
     ],
-    ids=["whole-row", "to-json", "format-row", "struct", "unnest", "array-of-struct", "string-agg"],
+    ids=[
+        "whole-row",
+        "to-json",
+        "format-row",
+        "struct",
+        "unnest",
+        "array-of-struct",
+        "string-agg",
+        "string-agg-of-renamed-key",
+        "string-agg-of-order-ids",
+        "string-agg-of-renamed-attribute",
+        "string-agg-of-renamed-attributes-in-cte",
+        "string-agg-per-line-item",
+        "unnest-of-subquery",
+        "unnest-of-column",
+    ],
 )
 def test_guard_row_values_and_containers_are_rejected(sql: str, manager_scope: AccessScope) -> None:
     with pytest.raises((CustomerLevelDataError, UnsupportedSqlError)):
@@ -619,3 +644,117 @@ def test_guard_per_customer_groupings_do_not_anonymize(
 )
 def test_guard_legitimate_aggregations_still_pass(sql: str, manager_scope: AccessScope) -> None:
     assert guard(sql, manager_scope).sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT m, COUNT(*) AS items FROM UNNEST([DATE '2026-09-01', DATE '2026-10-01']) AS m "
+        "JOIN order_items oi ON DATE_TRUNC(DATE(oi.created_at), MONTH) = m GROUP BY m",
+        "SELECT d FROM UNNEST(GENERATE_DATE_ARRAY('2026-01-01', '2026-03-01', INTERVAL 1 MONTH)) "
+        "AS d",
+        "SELECT brand, STRING_AGG(DISTINCT category, ', ') AS categories FROM products "
+        "GROUP BY brand",
+        "SELECT SUM(sale_price) AS spend FROM order_items GROUP BY customer_key "
+        "ORDER BY spend DESC LIMIT 5",
+    ],
+    ids=["literal-months", "generated-dates", "categories-per-brand", "top-spend-ranking"],
+)
+def test_guard_analyst_patterns_over_literals_and_product_attributes_pass(
+    sql: str, manager_scope: AccessScope
+) -> None:
+    assert guard(sql, manager_scope).min_group_size is None
+
+
+# --- Minimum group size (k-anonymity) ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sql", "having"),
+    [
+        (
+            "SELECT state, AVG(age) AS avg_age FROM customers GROUP BY state",
+            "HAVING COUNT(DISTINCT customers.customer_key) >= 5",
+        ),
+        (
+            "SELECT oi.id, MAX(c.age) AS age FROM order_items oi "
+            "JOIN customers c ON c.customer_key = oi.customer_key GROUP BY oi.id",
+            "HAVING COUNT(DISTINCT oi.customer_key) >= 5",
+        ),
+        (
+            "SELECT SUM(oi.sale_price) AS spend FROM order_items oi "
+            "JOIN customers c ON c.customer_key = oi.customer_key "
+            "WHERE c.age = 33 AND c.state = 'Texas'",
+            "HAVING COUNT(DISTINCT oi.customer_key) >= 5",
+        ),
+        (
+            "WITH per AS (SELECT customer_key AS k, MAX(state) AS st FROM customers "
+            "GROUP BY customer_key) SELECT st, COUNT(*) AS n FROM per GROUP BY st HAVING n > 1",
+            "HAVING n > 1 AND COUNT(DISTINCT per.k) >= 5",
+        ),
+    ],
+    ids=["group-by-attribute", "attribute-per-line-item", "singling-out-filter", "renamed-key"],
+)
+def test_guard_aggregates_about_people_get_a_minimum_group_size(
+    sql: str, having: str, manager_scope: AccessScope
+) -> None:
+    result = guard(sql, manager_scope)
+
+    assert having in result.sql
+    assert result.min_group_size == 5
+
+
+def test_guard_minimum_group_size_reaches_inner_aggregations(manager_scope: AccessScope) -> None:
+    # The grouping that could expose a small group is inside the CTE, not in the output.
+    result = guard(
+        "WITH by_state AS (SELECT state, AVG(age) AS avg_age FROM customers GROUP BY state) "
+        "SELECT state, avg_age FROM by_state ORDER BY avg_age DESC",
+        manager_scope,
+    )
+
+    assert "GROUP BY state HAVING COUNT(DISTINCT customers.customer_key) >= 5" in result.sql
+
+
+def test_guard_attribute_grouping_without_customer_key_in_reach_is_rejected(
+    manager_scope: AccessScope,
+) -> None:
+    with pytest.raises(CustomerLevelDataError, match="customer_key in the same SELECT"):
+        guard(
+            "WITH rows AS (SELECT c.state, oi.sale_price FROM order_items oi "
+            "JOIN customers c ON c.customer_key = oi.customer_key) "
+            "SELECT state, SUM(sale_price) AS revenue FROM rows GROUP BY state",
+            manager_scope,
+        )
+
+
+def test_guard_rows_picked_by_customer_attributes_are_rejected(
+    manager_scope: AccessScope,
+) -> None:
+    # Each returned order would be known to belong to a 33-year-old from Texas.
+    with pytest.raises(CustomerLevelDataError):
+        guard(
+            "SELECT o.order_id FROM orders o JOIN customers c ON c.customer_key = o.customer_key "
+            "WHERE c.age = 33 AND c.state = 'Texas'",
+            manager_scope,
+        )
+
+
+def test_guard_product_only_query_has_no_group_size_rule(manager_scope: AccessScope) -> None:
+    result = guard(
+        "SELECT brand, AVG(retail_price) AS p FROM products GROUP BY brand", manager_scope
+    )
+
+    assert "HAVING" not in result.sql
+    assert result.min_group_size is None
+
+
+def test_guard_group_size_rule_survives_an_output_named_like_its_table(
+    manager_scope: AccessScope,
+) -> None:
+    # HAVING resolves the alias "customers" before the table of the same name.
+    result = guard(
+        "SELECT state, COUNT(DISTINCT customer_key) AS customers FROM customers GROUP BY state",
+        manager_scope,
+    )
+
+    assert "HAVING COUNT(DISTINCT customer_key) >= 5" in result.sql

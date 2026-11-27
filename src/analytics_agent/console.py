@@ -31,8 +31,14 @@ SPAN_ATTRIBUTES = (
     "sql_failures",
     "budget_refusals",
     "error_class",
+    "error",
+    "error_message",
+    "analyst_status",
     "ungrounded",
     "pii_redactions",
+    "trios",
+    "rating",
+    "min_group_size",
     "kind",
     "confirmed",
 )
@@ -41,6 +47,10 @@ SPAN_ATTRIBUTES = (
 def answer(text: str, trace_id: str) -> None:
     console.print(Panel(Markdown(text or "_(no answer)_"), title="Agent", border_style="cyan"))
     console.print(f"[dim]trace {short(trace_id)} · /trace for details[/dim]")
+
+
+def report(title: str, body: str, created: str) -> None:
+    console.print(Panel(Markdown(body), title=title, subtitle=created, border_style="blue"))
 
 
 def confirmation(hint: str) -> None:
@@ -77,6 +87,14 @@ def trace(path: Path, trace_id: str) -> None:
     sql = [s["attributes"]["sql"] for s in spans if s["name"] == "sql_guard"]
     for index, statement in enumerate(sql, 1):
         console.print(Panel(statement, title=f"SQL {index} (agent's, before scope rewrite)"))
+    for span in spans:
+        attrs = span["attributes"]
+        if span["name"].startswith("tool:") and attrs.get("finding"):
+            lines = [attrs["finding"], *(f"- {item}" for item in attrs.get("findings") or [])]
+            lines += [f"caveat: {item}" for item in attrs.get("caveats") or []]
+            console.print(Panel("\n".join(lines), title="Analyst result"))
+        if span["name"] == "output_guard" and attrs.get("answer"):
+            console.print(Panel(Markdown(attrs["answer"]), title="Answer shown to the user"))
 
 
 def span_label(span: dict[str, Any]) -> str:
@@ -110,6 +128,8 @@ def metrics(data: AgentMetrics) -> None:
         ("Self-correction", "Recovered after a failed query", pct(data.sql_recovery_rate)),
         ("Self-correction", "Empty results", pct(data.empty_result_rate)),
         ("Quality", "Answers with ungrounded figures", str(data.ungrounded_answers)),
+        ("Quality", "User feedback", fmt(data.feedback)),
+        ("Quality", "Analyst runs using Golden Bucket playbooks", str(data.answers_with_playbooks)),
         ("Safety", "Guard rejections", fmt(data.guard_rejections)),
         ("Safety", "PII scrubber hits (target 0)", str(data.pii_redactions)),
         ("Safety", "Delete confirmations", fmt(data.confirmations)),

@@ -1,0 +1,28 @@
+id: return_rate_by_category
+question: Which categories have the highest return rate?
+also_asked:
+  - Where are we losing revenue to returns?
+  - Are returns getting worse?
+  - Return rate by brand or product
+intent: [returns, return rate, quality]
+approach: |
+  1. Return rate per category with the number of delivered items next to it: a high rate
+     on a handful of items is noise, so leave out categories with few items.
+  2. Show the revenue lost to returns, which ranks categories by impact rather than rate.
+  3. If asked about a trend, repeat by month.
+sql_template: |
+  SELECT p.category,
+         COUNTIF(oi.status IN ('Complete', 'Returned')) AS delivered_items,
+         COUNTIF(oi.status = 'Returned') AS returned_items,
+         ROUND(SAFE_DIVIDE(COUNTIF(oi.status = 'Returned'),
+                           COUNTIF(oi.status IN ('Complete', 'Returned'))) * 100, 2) AS return_rate_pct,
+         ROUND(SUM(IF(oi.status = 'Returned', oi.sale_price, 0)), 2) AS returned_value
+  FROM order_items oi
+  JOIN products p ON p.id = oi.product_id
+  WHERE DATE(oi.created_at) BETWEEN '2026-07-01' AND '2026-09-30'
+  GROUP BY p.category
+  HAVING COUNTIF(oi.status IN ('Complete', 'Returned')) >= 20
+  ORDER BY return_rate_pct DESC
+metric_definitions: [return_rate]
+provenance: {source: human, author: analytics_team, quality: 0.9}
+schema_version: 1

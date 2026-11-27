@@ -6,10 +6,11 @@ in production): identity comes from --user, which stands in for the gateway's lo
 
 import asyncio
 import logging
-import warnings
 
 import typer
 import yaml
+from google.auth.exceptions import DefaultCredentialsError
+from pydantic import ValidationError
 from rich.prompt import Confirm
 
 from analytics_agent import console as ui
@@ -18,9 +19,13 @@ from analytics_agent.agents.chat import ChatSession, TurnOutcome
 from analytics_agent.agents.state import ToolEnv
 from analytics_agent.agents.tools import find_reports_core
 from analytics_agent.exceptions import AppError
+from analytics_agent.observability.logs import configure_logging
 from analytics_agent.observability.metrics import compute_metrics
-from analytics_agent.reports.services import UndoLastDeletion
-from analytics_agent.settings import get_settings
+from analytics_agent.observability.tracing import redact
+from analytics_agent.reports.services import GetReport, UndoLastDeletion
+from analytics_agent.settings import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 app = typer.Typer(add_completion=False, help="BigQuery analytics agent for executives.")
 
@@ -29,19 +34,13 @@ Ask a question in plain English, e.g. "What was our revenue by brand last quarte
 Commands:
   /trace [id]   show what the agent did for the last (or given) turn
   /metrics      reliability, self-correction, safety and cost metrics
+  /good, /bad   rate the last answer (optionally add a note)
   /reports      list your saved reports
+  /report <id>  open a saved report
   /undo         restore the reports deleted last (30-day window)
   /new          start a new conversation
   /help         this help
   /exit         quit"""
-
-
-def quiet_logs(verbose: bool) -> None:
-    logging.basicConfig(level=logging.INFO if verbose else logging.ERROR)
-    if not verbose:
-        warnings.filterwarnings("ignore")
-        for name in ("google_adk", "google_genai", "httpx", "anthropic"):
-            logging.getLogger(name).setLevel(logging.ERROR)
 
 
 @app.command()
@@ -51,13 +50,42 @@ def chat(
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show logs"),
 ) -> None:
     """Start an interactive chat as USER."""
-    quiet_logs(verbose)
-    asyncio.run(chat_loop(user, session))
+    asyncio.run(chat_loop(user, session, verbose))
 
 
-async def chat_loop(user: str, session_id: str | None) -> None:
-    settings = get_settings()
-    runtime = build_runtime(settings)
+def load_settings() -> Settings:
+    """Settings, or a readable setup message instead of a validation traceback."""
+    try:
+        return get_settings()
+    except ValidationError as exc:
+        problems = "\n".join(
+            f"- {'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors()
+        )
+        ui.error(f"The configuration is incomplete (see README: Setup):\n{problems}")
+        raise typer.Exit(code=1) from exc
+
+
+def open_runtime(settings: Settings) -> AgentRuntime:
+    """The agent runtime, or a readable setup message for the usual first-run problems."""
+    try:
+        return build_runtime(settings)
+    except DefaultCredentialsError as exc:
+        ui.error(
+            "Google Cloud credentials were not found. Run:\n"
+            "  gcloud auth application-default login\n"
+            "and set GOOGLE_CLOUD_PROJECT (see README: Setup)."
+        )
+        raise typer.Exit(code=1) from exc
+    except (AppError, ValueError, OSError) as exc:
+        ui.error(f"The agent could not start: {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+async def chat_loop(user: str, session_id: str | None, verbose: bool = False) -> None:
+    settings = load_settings()
+    configure_logging(settings.log_path, verbose)
+    runtime = open_runtime(settings)
     try:
         scope = runtime.deps.access.scope_for(user)
     except AppError as exc:
@@ -87,18 +115,26 @@ async def chat_loop(user: str, session_id: str | None) -> None:
                 await chat.start()
                 ui.info(f"New session {chat.session_id}.")
                 continue
-            run_command(command, argument.strip() or last_trace, runtime, user)
+            argument = argument.strip()
+            if command == "/trace":
+                argument = argument or last_trace
+            run_command(command, argument, runtime, user, last_trace)
             continue
         last_trace = await ask(chat, text) or last_trace
 
 
 async def ask(chat: ChatSession, text: str) -> str:
     try:
-        with ui.console.status("Thinking…"):
-            outcome = await chat.send(text)
+        # The status line follows the agent's steps (analysing, querying BigQuery, ...).
+        with ui.console.status("Thinking…") as status:
+            outcome = await chat.send(text, on_progress=status.update)
         outcome = await handle_confirmations(chat, outcome)
     except AppError as exc:
-        ui.error(str(exc))
+        ui.error(str(exc), exc.trace_id)
+        return exc.trace_id
+    except Exception:  # last resort: a client-side bug must not end the session
+        logger.exception("cli_turn_failed")
+        ui.error("Something went wrong while showing the answer. The session is still usable.")
         return ""
     ui.answer(outcome.text, outcome.trace_id)
     return outcome.trace_id
@@ -113,12 +149,14 @@ async def handle_confirmations(chat: ChatSession, outcome: TurnOutcome) -> TurnO
         for request in outcome.confirmations:
             ui.confirmation(request.hint or f"Approve {request.tool_name}?")
             decisions.append((request, Confirm.ask("Approve?", default=False, console=ui.console)))
-        with ui.console.status("Working…"):
-            outcome = await chat.answer_all(decisions)
+        with ui.console.status("Working…") as status:
+            outcome = await chat.answer_all(decisions, on_progress=status.update)
     return outcome
 
 
-def run_command(command: str, argument: str, runtime: AgentRuntime, user: str) -> None:
+def run_command(
+    command: str, argument: str, runtime: AgentRuntime, user: str, last_trace: str = ""
+) -> None:
     settings = runtime.deps.settings
     deps = runtime.deps
     if command == "/help":
@@ -128,15 +166,36 @@ def run_command(command: str, argument: str, runtime: AgentRuntime, user: str) -
             ui.error("No turn yet. Ask a question first, or pass a trace id.")
         else:
             ui.trace(settings.trace_path, argument)
+    elif command in ("/good", "/bad"):
+        if not last_trace:
+            ui.error("No answer to rate yet.")
+            return
+        # The signal the learning loop starts from: Trio candidates and failure mining.
+        deps.tracer.record(
+            last_trace, "feedback", "ok", None, rating=command[1:], note=redact(argument)
+        )
+        ui.info("Thanks, recorded.")
     elif command == "/metrics":
         ui.metrics(compute_metrics(settings.trace_path))
     elif command == "/reports":
         env = ToolEnv(deps=deps, user_id=user, session_id="cli", invocation_id="cli", state={})
         reports = find_reports_core(env, None, False)["reports"]
         for report in reports:
-            ui.console.print(f"- {report['title']} [dim]({report['created_at']})[/dim]")
+            ui.console.print(
+                f"- [bold]{report['report_id'][:8]}[/bold] {report['title']} "
+                f"[dim]({report['created_at']})[/dim]"
+            )
+        if reports:
+            ui.info("Open one with /report <id>.")
         if not reports:
             ui.info("No saved reports.")
+    elif command == "/report":
+        try:
+            report = GetReport(repo=deps.reports, owner_id=user, report_id=argument)()
+        except AppError as exc:
+            ui.error(str(exc))
+            return
+        ui.report(report.title, report.body, report.created_at.strftime("%Y-%m-%d %H:%M UTC"))
     elif command == "/undo":
         try:
             result = UndoLastDeletion(
@@ -158,19 +217,19 @@ def run_command(command: str, argument: str, runtime: AgentRuntime, user: str) -
 @app.command()
 def trace(trace_id: str) -> None:
     """Show the spans of one turn (a unique prefix of the trace id is enough)."""
-    ui.trace(get_settings().trace_path, trace_id)
+    ui.trace(load_settings().trace_path, trace_id)
 
 
 @app.command()
 def metrics() -> None:
     """Aggregate the trace log into reliability, safety and cost metrics."""
-    ui.metrics(compute_metrics(get_settings().trace_path))
+    ui.metrics(compute_metrics(load_settings().trace_path))
 
 
 @app.command()
 def users() -> None:
     """List the demo users and their brand scope."""
-    config = yaml.safe_load(get_settings().users_config.read_text())
+    config = yaml.safe_load(load_settings().users_config.read_text())
     for user_id, entry in config["users"].items():
         brands = "all brands" if entry["brands"] == "*" else ", ".join(entry["brands"])
         ui.console.print(f"[bold]{user_id}[/bold]: {entry['display_name']} — {brands}")
@@ -187,8 +246,8 @@ def run_eval(
     """Run the behavioural evals in evals/scenarios.yaml and write a scorecard."""
     from analytics_agent.evaluation.runner import run_all, write_scorecard
 
-    quiet_logs(verbose)
-    settings = get_settings()
+    settings = load_settings()
+    configure_logging(settings.log_path, verbose)
     with ui.console.status("Running scenarios…"):
         results = asyncio.run(run_all(settings, only, runs))
     for result in results:

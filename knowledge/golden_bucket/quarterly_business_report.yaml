@@ -1,0 +1,54 @@
+id: quarterly_business_report
+question: Create a report for the quarter including insights and action items for the next quarter
+also_asked:
+  - Write a quarterly performance report with recommendations
+  - Summarize last quarter and what we should do next
+intent: [report, quarterly review, action items, insights]
+approach: |
+  Two analyses, requested together, then the report:
+  1. Headline numbers by brand for the quarter and the one before: revenue, orders,
+     average order value, active customers, return rate, with the change in each.
+  2. Movers: the categories that gained and lost the most revenue versus the prior quarter.
+  That is enough for a report; go deeper only if the user asks.
+  Every action item must follow from a number in the report (a category that fell, a
+  return rate that is high) and name what to do about it next quarter.
+sql_template: |
+  WITH by_quarter AS (
+    SELECT p.brand,
+           DATE_TRUNC(DATE(oi.created_at), QUARTER) AS quarter,
+           SUM(IF(oi.status NOT IN ('Cancelled', 'Returned'), oi.sale_price, 0)) AS revenue,
+           COUNT(DISTINCT IF(oi.status NOT IN ('Cancelled', 'Returned'), oi.order_id, NULL)) AS orders,
+           COUNT(DISTINCT IF(oi.status NOT IN ('Cancelled', 'Returned'), oi.customer_key, NULL))
+             AS active_customers,
+           SAFE_DIVIDE(COUNTIF(oi.status = 'Returned'),
+                       COUNTIF(oi.status IN ('Complete', 'Returned'))) * 100 AS return_rate_pct
+    FROM order_items oi
+    JOIN products p ON p.id = oi.product_id
+    WHERE DATE(oi.created_at) BETWEEN '2025-10-01' AND '2026-03-31'
+    GROUP BY p.brand, quarter
+  )
+  -- One row per brand, the two quarters side by side, every change computed here.
+  SELECT cur.brand,
+         ROUND(prev.revenue, 2) AS revenue_prev,
+         ROUND(cur.revenue, 2) AS revenue,
+         ROUND(cur.revenue - prev.revenue, 2) AS revenue_change,
+         ROUND(SAFE_DIVIDE(cur.revenue - prev.revenue, prev.revenue) * 100, 2) AS revenue_change_pct,
+         prev.orders AS orders_prev,
+         cur.orders AS orders,
+         ROUND(SAFE_DIVIDE(prev.revenue, prev.orders), 2) AS average_order_value_prev,
+         ROUND(SAFE_DIVIDE(cur.revenue, cur.orders), 2) AS average_order_value,
+         prev.active_customers AS active_customers_prev,
+         cur.active_customers AS active_customers,
+         ROUND(prev.return_rate_pct, 2) AS return_rate_pct_prev,
+         ROUND(cur.return_rate_pct, 2) AS return_rate_pct
+  FROM by_quarter cur
+  LEFT JOIN by_quarter prev
+    ON prev.brand = cur.brand AND prev.quarter = DATE '2025-10-01'
+  WHERE cur.quarter = DATE '2026-01-01'
+  ORDER BY revenue DESC
+metric_definitions: [revenue, orders, average_order_value, active_customer, return_rate]
+report_excerpt: >-
+  Executive summary, key findings with a table, drivers, then three to five action items,
+  each tied to a figure.
+provenance: {source: human, author: analytics_team, quality: 0.96}
+schema_version: 1
