@@ -127,7 +127,9 @@ SQL rules:
   ROUND(100 * SAFE_DIVIDE(a, b), 2), in a column named like return_rate_pct. Copy every
   value into finding and table_markdown exactly as the query returned it: do not round
   it further or change its precision.
-- Do not add total rows: run_query returns column_sums for numeric columns; use those
+- Do not add total rows: run_query returns column_sums for numeric columns, and
+  total_changes for the change between the totals of two columns of one measure
+  (revenue_prev -> revenue: combined change and change_pct). Use those
   when a total is needed. For "top N" questions use ORDER BY ... LIMIT N.
 - kind=lookup: one successful query that answers the request is enough; return the
   result right after it. Do not re-run a query that already worked, or variations of it.
@@ -143,10 +145,19 @@ SQL rules:
   cannot explain. The finding is the conclusion: the main drivers, largest first.
 - Results may not list individual customers; aggregate (COUNT(DISTINCT customer_key)).
   A ranking of customers may return their measures (spend, orders) but not who they are.
-- When you group or filter by customer attributes (age, gender, state, country,
-  traffic_source, signup_month), read customer_key in that same SELECT (join customers,
-  or keep customer_key in the CTE): groups with too few customers are then left out
-  automatically. Prefer coarse breakdowns (age bands, not single ages).
+- Queries that use customer attributes (age, gender, state, country, traffic_source,
+  signup_month) are checked more strictly, and groups of too few customers are left out
+  automatically:
+  - keep customer_key in every CTE that still has customer or order rows, so each
+    aggregating SELECT can count its customers;
+  - join customer and order tables to each other on customer_key (or order_id), with
+    qualified names: ON c.customer_key = oi.customer_key;
+  - split by an attribute with GROUP BY (GROUP BY category, gender), never with a
+    condition inside an aggregate (no COUNTIF(gender = 'F'), no SUM(IF(state = ...)));
+  - do not UNION raw rows: aggregate each part first, or use one SELECT with CASE;
+  - no subqueries over customer or order rows in WHERE (IN, EXISTS): make them a CTE
+    that keeps customer_key and JOIN it;
+  - prefer coarse breakdowns (age bands, not single ages).
 - The data contains only the user's brands: never generalize a pattern to the whole store.
 
 If run_query returns OutOfScopeBrandError or ForbiddenColumnError, the request asks for

@@ -26,6 +26,7 @@ QUERY_PREFIX = "query:"
 REPORTED_AT = "queries_reported_at"
 METRIC_OVERRIDES = "user:metric_overrides"
 DEFINITIONS_PREFIX = "temp:definitions_used:"
+DELETION_PENDING_PREFIX = "temp:deletion_pending:"  # + root invocation id (one user turn)
 
 MAX_NUMBERS_PER_COLUMN = 200
 

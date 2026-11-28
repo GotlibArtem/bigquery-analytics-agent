@@ -105,9 +105,23 @@ def load_spans(path: Path) -> list[dict[str, Any]]:
     return spans
 
 
-def load_trace(path: Path, trace_id: str) -> list[dict[str, Any]]:
-    """Spans of one turn, in start order. Accepts a unique prefix of the trace id."""
+def load_trace(path: Path, trace_id: str, owner_id: str | None = None) -> list[dict[str, Any]]:
+    """Spans of one turn, in start order. Accepts a unique prefix of the trace id.
+
+    With owner_id, only that user's turns can be opened: a trace holds the question, the
+    SQL and the answer, so in the chat it is as private as the conversation. A prefix
+    that matches several of the visible turns matches none.
+    """
     spans = [s for s in load_spans(path) if s["trace_id"].startswith(trace_id)]
+    if owner_id is not None:
+        owned = {
+            s["trace_id"]
+            for s in spans
+            if s["name"] == "turn" and s["attributes"].get("user_id") == owner_id
+        }
+        spans = [s for s in spans if s["trace_id"] in owned]
+    if not trace_id or len({s["trace_id"] for s in spans}) > 1:
+        return []
     # Children are written before their parent (spans are written on end), so on equal
     # start times the root goes first.
     return sorted(spans, key=lambda s: (s["start"], s["parent_id"] is not None))

@@ -690,7 +690,7 @@ def test_guard_analyst_patterns_over_literals_and_product_attributes_pass(
         (
             "WITH per AS (SELECT customer_key AS k, MAX(state) AS st FROM customers "
             "GROUP BY customer_key) SELECT st, COUNT(*) AS n FROM per GROUP BY st HAVING n > 1",
-            "HAVING n > 1 AND COUNT(DISTINCT per.k) >= 5",
+            "HAVING (n > 1) AND COUNT(DISTINCT per.k) >= 5",
         ),
     ],
     ids=["group-by-attribute", "attribute-per-line-item", "singling-out-filter", "renamed-key"],
@@ -718,7 +718,7 @@ def test_guard_minimum_group_size_reaches_inner_aggregations(manager_scope: Acce
 def test_guard_attribute_grouping_without_customer_key_in_reach_is_rejected(
     manager_scope: AccessScope,
 ) -> None:
-    with pytest.raises(CustomerLevelDataError, match="customer_key in the same SELECT"):
+    with pytest.raises(CustomerLevelDataError, match="must read customer_key in every SELECT"):
         guard(
             "WITH rows AS (SELECT c.state, oi.sale_price FROM order_items oi "
             "JOIN customers c ON c.customer_key = oi.customer_key) "
@@ -775,6 +775,185 @@ def test_guard_singling_out_in_a_join_condition_gets_a_minimum_group_size(
 
     assert "HAVING COUNT(DISTINCT oi.customer_key) >= 5" in result.sql
     assert result.min_group_size == 5
+
+
+JOINED = "FROM order_items oi JOIN customers c ON c.customer_key = oi.customer_key"
+OHIO = "SELECT customer_key AS k, {extra} FROM customers WHERE age = 33 AND state = 'Ohio'"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Names are positional in a set operation: the key and attributes hide behind
+        # the first branch's aliases.
+        "WITH t AS (SELECT '' AS k, 0 AS a, '' AS s UNION ALL "
+        "SELECT customer_key, age, state FROM customers) SELECT k, a, s FROM t",
+        "WITH t AS (SELECT 0 AS a, 0.0 AS v UNION ALL SELECT oi.order_id, "
+        f"IF(c.age = 33, oi.sale_price, 0) {JOINED}) SELECT SUM(v) AS s FROM t",
+        "SELECT v, n FROM customers UNPIVOT(v FOR n IN (customer_key, state))",
+        f"SELECT order_id, F, M FROM (SELECT oi.order_id, c.gender, c.age {JOINED}) "
+        "PIVOT(MAX(age) FOR gender IN ('F', 'M'))",
+        # A condition inside the aggregate picks a subgroup the threshold does not count.
+        f"SELECT SUM(IF(c.age = 33 AND c.state = 'Ohio', oi.sale_price, 0)) AS s {JOINED}",
+        f"SELECT COUNTIF(c.gender = 'F') AS women {JOINED}",
+        f"SELECT MAX_BY(oi.sale_price, c.age) AS s {JOINED}",
+        f"SELECT APPROX_TOP_COUNT(c.age, 3) AS ages {JOINED}",
+        f"SELECT APPROX_QUANTILES(c.age, 100) AS ages {JOINED}",
+        "WITH tgt AS (SELECT customer_key AS k, 0 AS m FROM customers WHERE age = 33 "
+        "UNION ALL SELECT customer_key, 1 FROM customers WHERE state = 'Texas') "
+        "SELECT SUM(IF(tgt.m = 0, oi.sale_price, 0)) AS s "
+        "FROM order_items oi JOIN tgt ON tgt.k = oi.customer_key",
+        f"WITH v AS (SELECT oi.customer_key, IF(c.age = 33, oi.sale_price, 0) AS part {JOINED}) "
+        "SELECT SUM(part) AS s FROM v",
+        f"WITH v AS (SELECT oi.customer_key, IF(c.age = 33, oi.sale_price, 0) AS age {JOINED}) "
+        "SELECT SUM(age) AS s FROM v",
+        # The filter sits in a CTE; the rows come back from somewhere else.
+        f"WITH tgt AS ({OHIO.format(extra='1 AS one')}) SELECT oi.order_id, oi.sale_price "
+        "FROM order_items oi WHERE oi.customer_key IN (SELECT k FROM tgt)",
+        # ... or the members are flagged inside an expression.
+        "WITH tgt AS (SELECT oi.created_at AS t, oi.customer_key AS k "
+        f"{JOINED} WHERE c.age = 33 AND c.state = 'Ohio') "
+        "SELECT SUM(IF(oi.created_at IN (SELECT t FROM tgt), oi.sale_price, 0)) AS s "
+        "FROM order_items oi",
+        # A per-person source that hides its key cannot be counted.
+        "WITH tgt AS (SELECT oi.created_at AS t "
+        f"{JOINED} WHERE c.age = 33 AND c.state = 'Ohio') "
+        "SELECT SUM(IF(tgt.t = oi.created_at, oi.sale_price, 0)) AS s "
+        "FROM order_items oi CROSS JOIN tgt",
+        # A WHERE subquery narrows a SELECT that never counts customers: the products
+        # one person bought.
+        "SELECT p.category, COUNT(*) AS n FROM products p WHERE p.id IN ("
+        "SELECT product_id FROM order_items WHERE customer_key IN ("
+        "SELECT customer_key FROM customers WHERE age = 33 AND state = 'Ohio')) "
+        "GROUP BY p.category",
+        "SELECT COUNT(DISTINCT oi.product_id) AS n FROM order_items oi "
+        "WHERE EXISTS (SELECT 1 FROM customers c WHERE c.customer_key = oi.customer_key "
+        "AND c.age = 33 AND c.state = 'Ohio')",
+        # The filtered customer is joined to other buyers through a product, and their
+        # key is passed on: the count would be over the wrong people.
+        "WITH tgt AS (SELECT oi2.customer_key AS k, oi.sale_price AS sp FROM order_items oi "
+        "JOIN customers c ON c.customer_key = oi.customer_key AND c.age = 33 "
+        "JOIN order_items oi2 ON oi2.product_id = oi.product_id) "
+        "SELECT MAX(sp) AS s FROM tgt",
+        "WITH tgt AS (SELECT oi.product_id AS pid, oi.sale_price AS sp FROM order_items oi "
+        "JOIN customers c ON c.customer_key = oi.customer_key WHERE c.age = 33), "
+        "mid AS (SELECT oi2.customer_key AS k, tgt.sp FROM order_items oi2 "
+        "JOIN tgt ON tgt.pid = oi2.product_id) SELECT MAX(sp) AS s FROM mid",
+        f"WITH tgt AS (SELECT oi2.customer_key AS k, oi.sale_price AS sp {JOINED} "
+        "JOIN order_items oi2 ON oi2.customer_key = oi.customer_key OR "
+        "oi2.product_id = oi.product_id WHERE c.age = 33) SELECT MAX(sp) AS s FROM tgt",
+        "SELECT 1 AS c, c AS x FROM customers c",
+        "WITH t AS (SELECT customer_key || 'x' FROM customers) SELECT f0_ FROM t",
+        "WITH t(k) AS (SELECT customer_key FROM customers) SELECT k FROM t",
+    ],
+    ids=[
+        "union-renames-key",
+        "union-renames-conditional-value",
+        "unpivot",
+        "pivot",
+        "conditional-sum",
+        "countif",
+        "max-by-attribute",
+        "values-with-counts",
+        "all-quantiles",
+        "padded-union-with-marker",
+        "conditional-value-from-cte",
+        "conditional-value-named-age",
+        "filter-in-cte-rows-outside",
+        "membership-flag-subquery",
+        "membership-flag-keyless-source",
+        "products-narrowed-by-subquery",
+        "exists-in-where",
+        "other-buyers-key-through-product",
+        "keyless-source-then-other-buyers",
+        "key-equality-under-or",
+        "whole-row-behind-alias",
+        "auto-named-column",
+        "cte-column-list",
+    ],
+)
+def test_guard_per_customer_bypasses_are_rejected(sql: str, manager_scope: AccessScope) -> None:
+    with pytest.raises((CustomerLevelDataError, UnsupportedSqlError)):
+        guard(sql, manager_scope)
+
+
+def test_guard_group_size_counts_the_key_of_every_source(manager_scope: AccessScope) -> None:
+    # A padded first source must not stand in for the customers the groups describe.
+    result = guard(
+        "SELECT c.age, c.state, COUNT(*) AS n FROM order_items pad "
+        "JOIN order_items oi ON pad.status = oi.status "
+        "JOIN customers c ON c.customer_key = oi.customer_key GROUP BY c.age, c.state",
+        manager_scope,
+    )
+
+    for alias in ("pad", "oi", "c"):
+        assert f"COUNT(DISTINCT {alias}.customer_key) >= 5" in result.sql
+
+
+def test_guard_filter_in_cte_puts_the_group_size_on_the_aggregate_that_reads_it(
+    manager_scope: AccessScope,
+) -> None:
+    # The sum of the one 33-year-old in Ohio: the filter is in a CTE, the SUM outside.
+    result = guard(
+        f"WITH tgt AS ({OHIO.format(extra='1 AS one')}) SELECT SUM(oi.sale_price) AS s "
+        "FROM order_items oi JOIN tgt ON tgt.k = oi.customer_key",
+        manager_scope,
+    )
+
+    assert "COUNT(DISTINCT oi.customer_key) >= 5 AND COUNT(DISTINCT tgt.k) >= 5" in result.sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT c.state, AVG(c.age) AS avg_age, COUNT(DISTINCT oi.customer_key) AS buyers, "
+        f"SUM(oi.sale_price) AS revenue {JOINED} "
+        "WHERE c.state IN ('Texas', 'California') GROUP BY c.state",
+        "WITH per AS (SELECT oi.customer_key, c.state, SUM(oi.sale_price) AS spend, "
+        f"COUNT(DISTINCT oi.order_id) AS orders {JOINED} "
+        "WHERE c.state IN ('Texas', 'California') GROUP BY oi.customer_key, c.state) "
+        "SELECT state, AVG(spend) AS avg_spend, AVG(orders) AS avg_orders, "
+        "COUNT(DISTINCT customer_key) AS buyers FROM per GROUP BY state",
+        "WITH tx AS (SELECT oi.customer_key, oi.sale_price, c.traffic_source, "
+        "CASE WHEN c.age < 30 THEN 'under 30' ELSE '30+' END AS age_band "
+        f"{JOINED}) SELECT traffic_source, age_band, SUM(sale_price) AS revenue "
+        "FROM tx GROUP BY traffic_source, age_band",
+        "WITH by_state AS (SELECT c.state, SUM(oi.sale_price) AS revenue "
+        f"{JOINED} GROUP BY c.state) "
+        "SELECT state, revenue, revenue / SUM(revenue) OVER () AS share FROM by_state "
+        "UNION ALL SELECT 'all', SUM(revenue), 1 FROM by_state",
+        "SELECT state, APPROX_QUANTILES(age, 2)[OFFSET(1)] AS median_age FROM customers "
+        "GROUP BY state",
+        "WITH tx AS (SELECT oi.customer_key, o.status, c.gender, oi.sale_price "
+        "FROM order_items oi JOIN orders o ON o.order_id = oi.order_id "
+        "JOIN customers c USING (customer_key)) "
+        "SELECT gender, status, SUM(sale_price) AS revenue FROM tx GROUP BY gender, status",
+    ],
+    ids=[
+        "state-comparison",
+        "per-customer-then-average",
+        "bands-through-cte",
+        "share-and-total",
+        "median-age",
+        "three-tables-joined-on-order-and-key",
+    ],
+)
+def test_guard_group_analyses_over_customer_attributes_pass(
+    sql: str, manager_scope: AccessScope
+) -> None:
+    assert guard(sql, manager_scope).min_group_size == 5
+
+
+def test_guard_ranking_without_attributes_is_not_given_a_group_size(
+    manager_scope: AccessScope,
+) -> None:
+    result = guard(
+        "SELECT order_id, SUM(sale_price) AS total FROM order_items GROUP BY order_id "
+        "ORDER BY total DESC LIMIT 10",
+        manager_scope,
+    )
+
+    assert result.min_group_size is None
 
 
 def test_guard_product_only_query_has_no_group_size_rule(manager_scope: AccessScope) -> None:

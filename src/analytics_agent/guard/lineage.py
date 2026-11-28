@@ -14,48 +14,41 @@ PERSON_TABLES = frozenset({"customers", "orders", "order_items"})
 PERSON_ATTRIBUTES = ("age", "gender", "state", "country", "traffic_source", "signup_month")
 
 
-def filter_parts(select: exp.Select) -> list[exp.Expr]:
-    """Every clause of this SELECT that picks or orders rows: a condition on a customer
-    attribute works the same in WHERE, JOIN ... ON, HAVING, QUALIFY or ORDER BY."""
-    clauses = [select.args.get(name) for name in ("where", "having", "qualify", "order")]
-    conditions = [join.args.get("on") for join in select.args.get("joins") or []]
-    return [part for part in (*clauses, *conditions) if part is not None]
+def keys_in_reach(
+    select: exp.Select, key_names: set[str], ctes: dict[str, exp.Expr], levels: "PersonLevels"
+) -> list[exp.Column]:
+    """The customer key of every source of this SELECT that has one.
 
-
-def uses_names(select: exp.Select, names: set[str]) -> bool:
-    """True if this SELECT's own output, GROUP BY or any filtering clause mentions a name."""
-    parts = [*select.expressions, select.args.get("group"), *filter_parts(select)]
-    return any(part is not None and references(part, names, ()) for part in parts)
-
-
-def customer_key_in_reach(
-    select: exp.Select, key_names: set[str], ctes: dict[str, exp.Expr]
-) -> exp.Column | None:
-    """A column holding the customer key in one of this SELECT's own sources, if any.
-
+    Empty if a per-person source hides its key: the size of a group cannot be known then.
     HAVING resolves output aliases before table names, so a source whose name is also an
     output alias (`COUNT(...) AS customers FROM customers`) cannot be used qualified.
     """
     own = sources(select)
     outputs = {projection.alias.lower() for projection in select.expressions if projection.alias}
+    keys: list[exp.Column] = []
     for source in own:
+        column = source_key(source, key_names, ctes)
         alias = source.alias_or_name
-        if isinstance(source, exp.Table):
-            name = source.name.lower()
-            if name in ctes:
-                column = key_output(ctes[name], key_names)
-            else:
-                column = "customer_key" if name in PERSON_TABLES else None
-        elif isinstance(source, exp.Subquery):
-            column = key_output(source.this, key_names)
-        else:
-            column = None
-        if column is None or column.lower() in outputs:
-            continue
-        if alias and alias.lower() not in outputs:
-            return exp.column(column, table=alias)
-        if len(own) == 1:  # the bare name is unambiguous with a single source
-            return exp.column(column)
+        if column is not None and column.lower() not in outputs:
+            if alias and alias.lower() not in outputs:
+                keys.append(exp.column(column, table=alias))
+                continue
+            if len(own) == 1:  # the bare name is unambiguous with a single source
+                keys.append(exp.column(column))
+                continue
+        if levels.source_is_person_level(source):
+            return []
+    return keys
+
+
+def source_key(source: exp.Expr, key_names: set[str], ctes: dict[str, exp.Expr]) -> str | None:
+    if isinstance(source, exp.Table):
+        name = source.name.lower()
+        if name in ctes:
+            return key_output(ctes[name], key_names)
+        return "customer_key" if name in PERSON_TABLES else None
+    if isinstance(source, exp.Subquery):
+        return key_output(source.this, key_names)
     return None
 
 
@@ -77,22 +70,42 @@ def outer_selects(tree: exp.Expr) -> list[exp.Select]:
     raise UnsupportedSqlError("Unsupported query shape. Write a plain SELECT.")
 
 
+def named_projections(tree: exp.Expr) -> list[tuple[exp.Select, str, exp.Expr]]:
+    """Every projection with the name its value is known by downstream.
+
+    In a set operation the columns of all branches take the names of the first one, so
+    each later branch is also listed under those names, by position.
+    """
+    pairs = [
+        (select, projection.alias_or_name.lower(), projection)
+        for select in tree.find_all(exp.Select)
+        for projection in select.expressions
+    ]
+    for operation in tree.find_all(exp.SetOperation):
+        first, *rest = outer_selects(operation)
+        names = [projection.alias_or_name.lower() for projection in first.expressions]
+        for branch in rest:
+            pairs.extend(
+                (branch, name, projection)
+                for name, projection in zip(names, branch.expressions, strict=False)
+            )
+    return pairs
+
+
 def derived_names(tree: exp.Expr, seeds: set[str]) -> set[str]:
     """Output names computed from the key columns, to a fixpoint across all SELECTs.
 
     Any expression over the key, except a distinct count, is still a key.
     """
     names = set(seeds)
-    selects = list(tree.find_all(exp.Select))
+    pairs = named_projections(tree)
     changed = True
     while changed:
         changed = False
-        for select in selects:
-            for projection in select.expressions:
-                name = projection.alias_or_name.lower()
-                if name and name not in names and references(projection, names, KEY_COUNTERS):
-                    names.add(name)
-                    changed = True
+        for _, name, projection in pairs:
+            if name and name not in names and references(projection, names, KEY_COUNTERS):
+                names.add(name)
+                changed = True
     return names
 
 
@@ -154,16 +167,18 @@ class PersonLevels:
     def person_names(self) -> set[str]:
         """Person attributes and the output names derived from them at person level."""
         names = set(PERSON_ATTRIBUTES)
-        selects = [s for s in self.tree.find_all(exp.Select) if self.is_person_level(s)]
+        pairs = [
+            (name, projection)
+            for select, name, projection in named_projections(self.tree)
+            if self.is_person_level(select)
+        ]
         changed = True
         while changed:
             changed = False
-            for select in selects:
-                for projection in select.expressions:
-                    name = projection.alias_or_name.lower()
-                    if name and name not in names and references(projection, names, ()):
-                        names.add(name)
-                        changed = True
+            for name, projection in pairs:
+                if name and name not in names and references(projection, names, ()):
+                    names.add(name)
+                    changed = True
         return names
 
 

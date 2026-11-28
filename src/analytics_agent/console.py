@@ -70,8 +70,8 @@ def short(trace_id: str) -> str:
     return trace_id[:14]
 
 
-def trace(path: Path, trace_id: str) -> None:
-    spans = load_trace(path, trace_id)
+def trace(path: Path, trace_id: str, owner_id: str | None = None) -> None:
+    spans = load_trace(path, trace_id, owner_id)
     if not spans:
         error(f"No trace found for '{trace_id}'.")
         return

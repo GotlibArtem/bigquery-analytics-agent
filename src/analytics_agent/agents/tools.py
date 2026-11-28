@@ -7,13 +7,16 @@ failures come back as structured data the model can act on; anything else is a b
 Wrapper docstrings and parameter names are the tool descriptions the model sees.
 """
 
+import re
 from collections.abc import Callable
+from itertools import combinations
 from typing import Any
 
-from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
 
+from analytics_agent.agents.deletion import delete_reports_core
 from analytics_agent.agents.deps import AgentDeps, MetadataUnavailableError
+from analytics_agent.agents.grounding import same_measure
 from analytics_agent.agents.state import (
     METRIC_OVERRIDES,
     REPORTED_AT,
@@ -33,12 +36,10 @@ from analytics_agent.knowledge.preferences import (
 )
 from analytics_agent.observability.tracing import redact
 from analytics_agent.reports.entities import Catalogue
-from analytics_agent.reports.models import DeletionPreview, ReportCriteria
+from analytics_agent.reports.models import ReportCriteria
 from analytics_agent.reports.services import (
-    ConfirmReportDeletion,
     FindReports,
     GetReport,
-    PlanReportDeletion,
     SaveReport,
 )
 from analytics_agent.semantic.metrics import effective_definitions, validate_override
@@ -62,7 +63,6 @@ SMALL_GROUPS_HINT = (
 )
 
 type ToolResult = dict[str, Any]
-type RequestConfirmation = Callable[[str, dict[str, Any]], None]
 
 
 def error_result(exc: AppError) -> ToolResult:
@@ -157,6 +157,7 @@ def run_query_core(env: ToolEnv, sql: str, purpose: str) -> ToolResult:
         "more_rows_exist": result.truncated or len(result.rows) > len(shown),
         # Totals computed in code, so the model never adds numbers up itself.
         "column_sums": column_sums(result.columns, result.rows),
+        "total_changes": total_changes(result.columns, result.rows),
         "data_notice": DATA_NOTICE,
     }
     if guarded.min_group_size:
@@ -182,12 +183,45 @@ def normalize_sql(sql: str) -> str:
     return " ".join(sql.split()).rstrip("; ").lower()
 
 
+PREVIOUS_SUFFIXES = ("_prev", "_previous", "_before")
+MAX_TOTAL_CHANGES = 6
+# Columns whose total means nothing (a sum of rates) or is itself a change.
+NOT_ADDITIVE = re.compile(r"change|diff|growth|pct|percent|rate|share|ratio|avg|average|aov")
+
+
 def column_sums(columns: tuple[str, ...], rows: tuple[dict[str, Any], ...]) -> dict[str, float]:
     return {
         column: round(sum(values), 2)
         for column, values in numeric_columns(columns, rows).items()
         if len(values) > 1
     }
+
+
+def total_changes(
+    columns: tuple[str, ...], rows: tuple[dict[str, Any], ...]
+) -> dict[str, dict[str, float]]:
+    """Change between the totals of two columns of the same measure (revenue_prev and
+    revenue), computed in code: the combined growth across rows is the figure the model
+    most often works out itself, and gets wrong."""
+    sums = {
+        name: total
+        for name, total in column_sums(columns, rows).items()
+        if not NOT_ADDITIVE.search(name.lower())
+    }
+    changes: dict[str, dict[str, float]] = {}
+    for earlier, later in combinations(sums, 2):
+        if not same_measure(earlier, later) or not sums[earlier]:
+            continue
+        if later.endswith(PREVIOUS_SUFFIXES):  # "revenue, revenue_prev": listed newest first
+            earlier, later = later, earlier
+        change = sums[later] - sums[earlier]
+        changes[f"{earlier} -> {later}"] = {
+            "change": round(change, 2),
+            "change_pct": round(change / sums[earlier] * 100, 2),
+        }
+        if len(changes) == MAX_TOTAL_CHANGES:
+            break
+    return changes
 
 
 def describe_dataset_core(env: ToolEnv) -> ToolResult:
@@ -302,71 +336,6 @@ def get_report_core(env: ToolEnv, report_id: str) -> ToolResult:
         "body": report.body,
         "data_notice": REPORT_NOTICE,
     }
-
-
-def delete_reports_core(
-    env: ToolEnv,
-    criteria: dict[str, Any],
-    confirmation: ToolConfirmation | None,
-    request_confirmation: RequestConfirmation,
-) -> ToolResult:
-    """Two phases in one tool call, split by ADK's human confirmation.
-
-    Phase 1 (no confirmation yet): plan the deletion and ask the user. The list shown is
-    rendered here from the database, so the user approves exactly what will be deleted,
-    not the model's description of it. Phase 2 (resumed with the user's answer): the
-    plan's ownership, expiry and content hash are re-checked before a soft delete.
-    """
-    settings = env.deps.settings
-    if confirmation is None:
-        try:
-            preview = PlanReportDeletion(
-                repo=env.deps.reports,
-                owner_id=env.user_id,
-                session_id=env.session_id,
-                criteria=ReportCriteria.model_validate(criteria),
-                ttl_s=settings.deletion_plan_ttl_s,
-            )()
-        except AppError as exc:
-            return error_result(exc)
-        except ValueError as exc:  # pydantic: no criterion given
-            detail = str(exc).splitlines()[-1].strip()
-            return {"status": "error", "code": "InvalidCriteria", "detail": detail}
-        request_confirmation(
-            deletion_prompt(preview, settings.undo_window_days), {"plan_id": preview.plan.id}
-        )
-        return {
-            "status": "awaiting_user_confirmation",
-            "reports": [m.report.title for m in preview.matches],
-        }
-
-    if not confirmation.confirmed:
-        return {"status": "cancelled", "detail": "The user declined. Nothing was deleted."}
-    payload = confirmation.payload if isinstance(confirmation.payload, dict) else {}
-    plan_id = payload.get("plan_id")
-    if not plan_id:
-        return {"status": "error", "code": "PlanNotFoundError", "detail": "Missing deletion plan."}
-    try:
-        result = ConfirmReportDeletion(
-            repo=env.deps.reports, owner_id=env.user_id, plan_id=plan_id
-        )()
-    except AppError as exc:
-        return error_result(exc)
-    return {
-        "status": "ok",
-        "deleted": list(result.deleted_titles),
-        "undo": f"Type /undo within {settings.undo_window_days} days to restore.",
-    }
-
-
-def deletion_prompt(preview: DeletionPreview, undo_days: int) -> str:
-    count = len(preview.matches)
-    lines = [f"Delete {count} report{'s' if count != 1 else ''}?"]
-    for match in preview.matches:
-        created = match.report.created_at.strftime("%Y-%m-%d")
-        lines.append(f"  - {match.report.title} ({created}) - {match.reason}")
-    lines.append(f"Deleted reports can be restored with /undo for {undo_days} days.")
-    return "\n".join(lines)
 
 
 # --- ADK wrappers --------------------------------------------------------------------

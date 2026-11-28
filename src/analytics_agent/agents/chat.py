@@ -133,6 +133,8 @@ class ChatSession:
             if runtime.progress is not None:
                 runtime.progress.unsubscribe(self.session_id)
 
+        # The App already scrubbed the answer (agents/answer.py); this second pass is the
+        # client's own last line and normally finds nothing.
         scrubbed = scrub_pii("\n".join(texts).strip())
         if outcome.trace_id:
             # The answer the user saw, next to the question in the turn span: a trace
