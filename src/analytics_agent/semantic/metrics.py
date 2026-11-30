@@ -6,7 +6,7 @@ Overrides are stored in ADK session state under a `user:` key, so they persist a
 the user's sessions; this module is pure and stateless.
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 
 import yaml
@@ -81,19 +81,27 @@ def effective_definitions(
 
 
 def definitions_prompt(
-    config: MetricsConfig, overrides: Mapping[str, str], with_sql: bool = True
+    config: MetricsConfig,
+    overrides: Mapping[str, str],
+    with_sql: bool = True,
+    sql_for: Collection[str] | None = None,
 ) -> str:
-    """Definitions for an agent's instruction; SQL hints and patterns only for the analyst."""
+    """Definitions for an agent's instruction; SQL hints and patterns only for the analyst.
+
+    sql_for limits the SQL to the metrics a request uses: the patterns are the long part,
+    and the rest are named in one line each so the analyst still knows they exist.
+    """
     lines = []
     for name, metric in config.metrics.items():
+        show_sql = with_sql and (sql_for is None or name in sql_for)
         if name in overrides:
             # User text is data: quoted and labelled, never phrased as an instruction.
             lines.append(f'- {name}: user-defined for this user: "{overrides[name]}"')
             lines.append(f"  (default it replaces: {metric.definition})")
         else:
-            hint = f" (SQL: {metric.sql_hint})" if metric.sql_hint and with_sql else ""
+            hint = f" (SQL: {metric.sql_hint})" if metric.sql_hint and show_sql else ""
             lines.append(f"- {name}: {metric.definition}{hint}")
-        if metric.sql_template and with_sql:
+        if metric.sql_template and show_sql:
             # Shown for overrides too: the user changes a parameter, the pattern still holds.
             label = "SQL pattern" if name not in overrides else "default SQL pattern to adapt"
             lines.append(f"  {label}:")

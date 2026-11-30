@@ -58,6 +58,17 @@ class Settings(BaseSettings):
     max_llm_calls_per_turn: int = 12  # then tools are refused and the model must answer
     max_llm_calls_hard: int = 16  # ADK RunConfig backstop per invocation
     max_tool_calls: int = 14
+    # Analyst runs per turn. A report needs two; one per period, brand or metric is waste.
+    max_analyst_calls_per_turn: int = 3
+    # --- Cost ---
+    # Tokens one user may spend per UTC day before new questions are refused; 0 = no limit.
+    # 2,000,000 is about 150 lookups or 60 reports (docs/token-usage.md).
+    daily_token_budget: int = Field(default=2_000_000, ge=0)
+    # List prices, USD per million tokens (Flash-Lite, November 2026). Used for the cost
+    # shown in /metrics and the eval scorecard; they change, so they are configuration.
+    price_input_per_mtok: float = 0.30
+    price_cached_input_per_mtok: float = 0.03
+    price_output_per_mtok: float = 2.50
     max_sql_corrections: int = 3
     compaction_token_threshold: int = 30_000  # summarize older events beyond this
 

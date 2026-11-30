@@ -19,6 +19,7 @@ from analytics_agent.data.catalogue import DataBounds, load_catalogue, load_data
 from analytics_agent.exceptions import AppError
 from analytics_agent.knowledge.golden_bucket import GoldenBucket
 from analytics_agent.knowledge.persona import PersonaStore
+from analytics_agent.observability.cost import UsageLedger
 from analytics_agent.observability.tracing import Tracer
 from analytics_agent.reports.entities import Catalogue
 from analytics_agent.reports.repository import ReportRepository
@@ -44,6 +45,7 @@ class AgentDeps:
     reports: ReportRepository
     metrics: MetricsConfig
     tracer: Tracer
+    usage: UsageLedger = field(default_factory=lambda: UsageLedger.connect(":memory:"), repr=False)
     golden: GoldenBucket = field(default_factory=lambda: GoldenBucket([]), repr=False)
     persona: PersonaStore = field(default_factory=lambda: PersonaStore(None), repr=False)
     catalogue_cache: Catalogue | None = field(default=None, repr=False)
@@ -99,6 +101,7 @@ def build_deps(settings: Settings) -> AgentDeps:
         reports=ReportRepository.connect(settings.db_path),
         metrics=load_metrics_config(settings.metrics_config),
         tracer=Tracer(settings.trace_path),
+        usage=UsageLedger.connect(settings.db_path),
         golden=GoldenBucket.load(settings.golden_bucket_path),
         persona=PersonaStore(settings.persona_path),
     )

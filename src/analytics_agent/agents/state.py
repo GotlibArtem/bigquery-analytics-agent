@@ -22,6 +22,7 @@ from analytics_agent.agents.deps import AgentDeps
 
 # One state key per query / per analyst call. Parallel tool calls each write their own
 # state delta, and ADK merges deltas key by key, so a shared list would lose entries.
+MAX_TABLE_ROWS = 15  # rows of a result attached to the analyst's answer
 QUERY_PREFIX = "query:"
 REPORTED_AT = "queries_reported_at"
 METRIC_OVERRIDES = "user:metric_overrides"
@@ -53,6 +54,7 @@ class ToolEnv:
     invocation_id: str  # root invocation = one user turn
     state: StateLike
     call_id: str | None = None
+    run_id: str = ""  # the agent run the tool was called in (the analyst's nested run)
 
     @classmethod
     def from_tool_context(cls, deps: AgentDeps, tool_context: ToolContext) -> "ToolEnv":
@@ -65,6 +67,7 @@ class ToolEnv:
             invocation_id=root_invocation_id(tool_context._invocation_context),
             state=tool_context.state,
             call_id=tool_context.function_call_id,
+            run_id=tool_context._invocation_context.invocation_id,
         )
 
     @property
@@ -90,15 +93,43 @@ def record_query(
     purpose: str,
     columns: tuple[str, ...],
     rows: tuple[dict[str, Any], ...],
+    run_id: str = "",
 ) -> None:
     state[f"{QUERY_PREFIX}{call_id or uuid.uuid4().hex}"] = {
         "invocation_id": invocation_id,
+        "run_id": run_id,
+        "table": markdown_table(columns, rows),
         "sql": sql,
         "purpose": purpose,
         "row_count": len(rows),
         "numbers": numeric_columns(columns, rows),
         "at": dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
     }
+
+
+def markdown_table(columns: tuple[str, ...], rows: tuple[dict[str, Any], ...]) -> str:
+    """The first rows of a result as a Markdown table, values as BigQuery returned them."""
+    if not rows:
+        return ""
+    lines = ["| " + " | ".join(columns) + " |", "|" + " --- |" * len(columns)]
+    for row in rows[:MAX_TABLE_ROWS]:
+        lines.append("| " + " | ".join(cell_text(row.get(column)) for column in columns) + " |")
+    if len(rows) > MAX_TABLE_ROWS:
+        lines.append(f"(first {MAX_TABLE_ROWS} of {len(rows)} rows)")
+    return "\n".join(lines)
+
+
+def cell_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        return f"{value:.2f}" if abs(value) >= 0.01 or value == 0 else f"{value:.4g}"
+    return str(value).replace("|", "/").replace("\n", " ")
+
+
+def run_queries(state: StateLike, run_id: str) -> list[dict[str, Any]]:
+    """Successful queries of one analyst run, oldest first."""
+    return [query for query in all_queries(state) if query.get("run_id") == run_id]
 
 
 def numeric_columns(

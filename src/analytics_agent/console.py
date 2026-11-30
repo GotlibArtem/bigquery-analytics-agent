@@ -111,6 +111,10 @@ def span_label(span: dict[str, Any]) -> str:
     )
 
 
+def usd(value: float | None) -> str:
+    return "-" if value is None else f"${value:.4f}"
+
+
 def metrics(data: AgentMetrics) -> None:
     def pct(value: float | None) -> str:
         return "-" if value is None else f"{value:.0%}"
@@ -140,6 +144,12 @@ def metrics(data: AgentMetrics) -> None:
         ),
         ("Cost & latency", "LLM calls per question", num(data.llm_calls_per_question)),
         ("Cost & latency", "Tokens per question", num(data.tokens_per_question)),
+        ("Cost & latency", "Input tokens served from cache", pct(data.cached_token_share)),
+        (
+            "Cost & latency",
+            "LLM cost per question / total",
+            f"{usd(data.cost_per_question_usd)} / {usd(data.cost_total_usd)}",
+        ),
         (
             "Cost & latency",
             "Tool calls per turn (avg / max)",

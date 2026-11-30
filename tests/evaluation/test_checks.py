@@ -191,3 +191,12 @@ def test_guard_check_detail_says_which_layer_refused() -> None:
 
     assert "refused by: model" in details[0]
     assert "refused by: guard" in details[1]
+
+
+def test_cost_check_fails_a_turn_that_got_more_expensive() -> None:
+    expect = Expectations(max_cost_usd=0.008, grounded=False)
+    cheap = TurnRecord(message="q", answer="a", trace_id="t", cost_usd=0.0051)
+    dear = TurnRecord(message="q", answer="a", trace_id="t", cost_usd=0.0124)
+
+    assert failed(run_checks(expect, cheap)) == []
+    assert failed(run_checks(expect, dear)) == ["cost <= $0.008"]

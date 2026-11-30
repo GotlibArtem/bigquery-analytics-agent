@@ -3,7 +3,9 @@
 AgentTool turns AnalysisRequest into the tool's parameters and the analyst returns an
 AnalysisResult (ADK enforces output_schema on the final answer, tools stay available
 during the loop). Typed fields keep periods explicit, carry the metric names used so
-code can state the definitions, and stop numbers from being lost in paraphrase.
+code can state the definitions, and stop numbers from being lost in paraphrase. The
+table is not typed by the model at all: code attaches the rows of the query it names,
+which costs no output tokens and cannot mistype a digit.
 Field types stay simple so they work as a Gemini response schema.
 """
 
@@ -40,8 +42,16 @@ class AnalysisResult(BaseModel):
         description="Investigations only: what each breakdown showed, one entry per query, "
         "with its numbers. Include breakdowns that showed no difference.",
     )
+    table_query: int = Field(
+        default=0,
+        description="Which of your successful queries holds the key table: 1 for the "
+        "first, 2 for the second, ...; 0 for the last one. Its rows are attached to the "
+        "result by the system.",
+    )
     table_markdown: str = Field(
-        default="", description="Key numbers as a Markdown table, at most 15 rows; '' if none."
+        default="",
+        description="Leave empty. The system fills it with the rows of the query named "
+        "in table_query, exactly as BigQuery returned them.",
     )
     metrics_used: list[str] = Field(
         default_factory=list, description="Names of the metric definitions applied."
@@ -49,4 +59,3 @@ class AnalysisResult(BaseModel):
     caveats: list[str] = Field(
         default_factory=list, description="Truncation, small groups, assumptions made."
     )
-    sql: str = Field(default="", description="The final SQL that produced the numbers.")

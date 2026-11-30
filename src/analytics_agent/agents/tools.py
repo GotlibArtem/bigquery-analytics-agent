@@ -146,7 +146,14 @@ def run_query_core(env: ToolEnv, sql: str, purpose: str) -> ToolResult:
     )
 
     record_query(
-        env.state, env.invocation_id, env.call_id, sql, purpose, result.columns, result.rows
+        env.state,
+        env.invocation_id,
+        env.call_id,
+        sql,
+        purpose,
+        result.columns,
+        result.rows,
+        run_id=env.run_id,
     )
     shown = result.rows[:MAX_ROWS_TO_MODEL]
     response: ToolResult = {

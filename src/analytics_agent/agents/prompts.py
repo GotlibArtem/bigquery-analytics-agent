@@ -1,9 +1,10 @@
 """Instructions for both agents: a static part (identical for every user) followed by a
 dynamic part rendered per call from the ADK context (user, date, data range, metrics).
 
-Both go into the system instruction, static first: the prefix stays stable within a
-turn, which context caching needs. (ADK's static_instruction would move the dynamic part
-into user content, changing the conversation prefix between calls.)
+Both go into the system instruction. Each instruction is about 3,000 tokens and is paid
+again on every call, so it carries only what the request needs. That is below the 4,096
+tokens the provider needs to cache a repeated prefix; making it longer to reach the cache
+was measured and cost more, not less (docs/token-usage.md).
 
 Instructions shape behaviour; they never enforce safety. Access scope, PII removal, SQL
 safety, delete confirmation and the definitions footer are enforced in code.
@@ -11,14 +12,16 @@ safety, delete confirmation and the definitions footer are enforced in code.
 
 import datetime as dt
 import json
+from typing import Any
 
 from google.adk.agents.readonly_context import ReadonlyContext
 
 from analytics_agent.agents.deps import AgentDeps
 from analytics_agent.agents.state import METRIC_OVERRIDES, root_invocation_id
 from analytics_agent.guard.logical_schema import JOIN_KEYS, LOGICAL_TABLES
+from analytics_agent.knowledge.golden_bucket import TrioMatch
 from analytics_agent.knowledge.preferences import PREFERENCES_KEY, preferences_prompt
-from analytics_agent.semantic.metrics import definitions_prompt
+from analytics_agent.semantic.metrics import definitions_prompt, normalize_metric_name
 
 
 def schema_text() -> str:
@@ -39,9 +42,15 @@ How to work:
   question, the metric names, explicit dates (date_from/date_to) and the breakdown.
   Ask for exactly what the user needs, including derived figures (change, growth %,
   share, ranking), so one request is enough; call it again only when a step depends on
-  the previous result.
+  the previous result. A comparison of two periods or two groups is one request: the
+  analyst returns both sides and the change. Never send one request per period, per
+  brand or per metric. At most three analyses are allowed per question.
+- kind="investigation" is only for questions that ask why, or what explains a
+  difference. "Which grew the most", rankings, comparisons, trends and every analysis
+  of a report are kind="lookup": an investigation costs three times as much.
 - "Why" questions (why is X lower, why did Y change, what is driving Z): call
-  data_analyst with kind="investigation" and say what has to be explained (the two
+  data_analyst with kind="investigation" straight away, not a lookup first, and say
+  what has to be explained (the two
   groups or periods to compare, and the metric). It sizes the gap and breaks it down
   along several dimensions in one call. If its findings point to one more specific
   check, you may call it once more.
@@ -72,8 +81,10 @@ Answer format:
   One comparison table alone is not an answer to "why".
 
 Reports:
-- When asked for a report, decide which two or three analyses it needs and request them
-  all in one step: several data_analyst calls at once, each kind="lookup". Then write
+- When asked to create or write a report (not to save an answer you already gave),
+  request two analyses in one step, both kind="lookup": the
+  headline numbers for the period and the one before with the change in each, and what
+  moved most (for example categories) between the two periods. Then write
   the report from what came back; do not request more analyses after that.
 - Ask for every change and growth figure you intend to quote. A change, growth rate or
   total that data_analyst did not return is not quoted as a number: describe the
@@ -87,7 +98,8 @@ Reports:
 - Tables in answers and reports use readable headers ("Revenue Q1 2026", not
   revenue_q1_2026), money with a currency sign, and only the columns the point needs.
 - Write the full report in your answer. Call save_report only when the user asks to
-  save; otherwise just offer to save it.
+  save; otherwise just offer to save it. "Save that as a report" means saving the
+  answer you already gave: call save_report with it and run no new analysis.
 - To show a saved report: find_reports, then get_report, and present its text as it
   was saved, with the date. Its figures are from that date; do not re-check them unless
   asked.
@@ -125,24 +137,14 @@ SQL rules:
   must come from query results or column_sums.
 - Rates and shares: return them from SQL as percentages rounded to two decimals,
   ROUND(100 * SAFE_DIVIDE(a, b), 2), in a column named like return_rate_pct. Copy every
-  value into finding and table_markdown exactly as the query returned it: do not round
-  it further or change its precision.
+  value into finding exactly as the query returned it: do not round it further or change
+  its precision.
 - Do not add total rows: run_query returns column_sums for numeric columns, and
   total_changes for the change between the totals of two columns of one measure
   (revenue_prev -> revenue: combined change and change_pct). Use those
   when a total is needed. For "top N" questions use ORDER BY ... LIMIT N.
 - kind=lookup: one successful query that answers the request is enough; return the
   result right after it. Do not re-run a query that already worked, or variations of it.
-- kind=investigation: run up to 4 queries, each testing a different explanation.
-  1. Size it: the metric for both groups or periods, with volume and value split apart
-     (customers, orders per customer, average order value, revenue per customer).
-  2-4. Break the gap down along the dimensions most likely to explain it, one query per
-     dimension, both groups side by side with shares: product mix (category, department,
-     brand); customer mix (traffic_source, age band, gender, signup_month for new versus
-     returning); returns and cancellations (status); timing (by month).
-  Stop early once the gap is explained. Put what each query showed in findings,
-  including the ones that showed no difference, and say in caveats what the data
-  cannot explain. The finding is the conclusion: the main drivers, largest first.
 - Results may not list individual customers; aggregate (COUNT(DISTINCT customer_key)).
   A ranking of customers may return their measures (spend, orders) but not who they are.
 - Queries that use customer attributes (age, gender, state, country, traffic_source,
@@ -166,8 +168,26 @@ reason. For any other error, read the detail and fix the query (you get a few at
 If it returns no rows, check the filters once before reporting no_data.
 
 Return the result: status, finding (one or two sentences with the key numbers),
-findings (investigations only), table_markdown (at most 15 rows), metrics_used (names
-of the definitions you applied), caveats, and the final sql.
+findings (investigations only), metrics_used (names of the definitions you applied),
+caveats, and table_query: which of your queries holds the key table (for an
+investigation usually 1, the sizing query). Do not write the table or the SQL yourself:
+the system attaches the rows of that query, so select readable column names and at most
+15 rows in the query whose table should be shown.
+"""
+
+
+INVESTIGATION_RULES = """\
+This request is an investigation (kind=investigation):
+- Run up to 4 queries, each testing a different explanation.
+  1. Size it: the metric for both groups or periods, with volume and value split apart
+     (customers, orders per customer, average order value, revenue per customer).
+  2-4. Break the gap down along the dimensions most likely to explain it, one query per
+     dimension, both groups side by side with shares: product mix (category, department,
+     brand); customer mix (traffic_source, age band, gender, signup_month for new versus
+     returning); returns and cancellations (status); timing (by month).
+  Stop early once the gap is explained. Put what each query showed in findings,
+  including the ones that showed no difference, and say in caveats what the data
+  cannot explain. The finding is the conclusion: the main drivers, largest first.
 """
 
 
@@ -222,12 +242,20 @@ def playbooks(deps: AgentDeps, ctx: ReadonlyContext, for_planning: bool = False)
     SQL pattern. Both search with what they were asked: the user's message, and the
     analysis request the orchestrator derived from it.
     """
+    matches = retrieve(deps, ctx)
+    if not matches:
+        return ""
+    header = PLANNING_HEADER if for_planning else PLAYBOOKS_HEADER
+    texts = [match.trio.plan() if for_planning else match.trio.playbook() for match in matches]
+    return header + "\n\n" + "\n\n".join(texts)
+
+
+def retrieve(deps: AgentDeps, ctx: ReadonlyContext) -> list[TrioMatch]:
+    """Trios similar to what this agent was asked; traced once per agent run."""
     content = ctx.user_content
     request = " ".join(part.text or "" for part in (content.parts or [])) if content else ""
     matches = deps.golden.search(request_question(request))
-    if not matches:
-        return ""
-    if deps.golden.mark_traced(ctx.invocation_id):
+    if matches and deps.golden.mark_traced(ctx.invocation_id):
         deps.tracer.record(
             root_invocation_id(ctx._invocation_context),
             "golden_bucket",
@@ -237,9 +265,7 @@ def playbooks(deps: AgentDeps, ctx: ReadonlyContext, for_planning: bool = False)
             trios=[match.trio.id for match in matches],
             scores=[round(match.score, 2) for match in matches],
         )
-    header = PLANNING_HEADER if for_planning else PLAYBOOKS_HEADER
-    texts = [match.trio.plan() if for_planning else match.trio.playbook() for match in matches]
-    return header + "\n\n" + "\n\n".join(texts)
+    return matches
 
 
 def request_question(request: str) -> str:
@@ -251,13 +277,33 @@ def request_question(request: str) -> str:
     return str(parsed.get("question") or request) if isinstance(parsed, dict) else request
 
 
+def analysis_request(ctx: ReadonlyContext) -> dict[str, Any]:
+    """The AnalysisRequest this analyst run was started with (AgentTool passes it as JSON)."""
+    content = ctx.user_content
+    text = " ".join(part.text or "" for part in (content.parts or [])) if content else ""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def analyst_instruction(deps: AgentDeps, ctx: ReadonlyContext) -> str:
+    """Only what this request needs: every token here is paid again on each call of the
+    run. The SQL patterns of metrics the request does not use and the rules for
+    investigations are left out when they do not apply (docs/token-usage.md)."""
     _, brands = brands_text(deps, ctx.user_id)
     overrides = ctx.state.get(METRIC_OVERRIDES) or {}
+    request = analysis_request(ctx)
+    matches = retrieve(deps, ctx)
+    needed = {normalize_metric_name(str(name)) for name in request.get("metrics") or []}
+    needed |= {name for match in matches for name in match.trio.metric_definitions}
     sections = [
         ANALYST_STATIC,
+        INVESTIGATION_RULES if request.get("kind") == "investigation" else "",
         f"Today (UTC): {today()}. Data available: {deps.data_range()}. Brands in scope: {brands}.",
-        f"Metric definitions:\n{definitions_prompt(deps.metrics, overrides)}",
+        "Metric definitions:\n"
+        + definitions_prompt(deps.metrics, overrides, sql_for=needed or None),
         playbooks(deps, ctx),
     ]
     return "\n\n".join(section for section in sections if section)

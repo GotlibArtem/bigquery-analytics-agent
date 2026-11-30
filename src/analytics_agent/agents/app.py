@@ -83,7 +83,13 @@ def build_app(deps: AgentDeps, model: BaseLlm | None = None) -> App:
     settings = deps.settings
     model = model or build_model(settings)
     budget = BudgetPlugin(settings)
-    tracing = TracingPlugin(deps.tracer, budget, primary_model=settings.model, analyst=ANALYST_NAME)
+    tracing = TracingPlugin(
+        deps.tracer,
+        budget,
+        primary_model=settings.model,
+        analyst=ANALYST_NAME,
+        usage=deps.usage,
+    )
     app = App(
         name=APP_NAME,
         root_agent=build_orchestrator(deps, model),

@@ -18,13 +18,19 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
+from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import Field
 
 from analytics_agent.agents.app import APP_NAME, AgentRuntime, build_app
 from analytics_agent.agents.chat import ChatSession
 from analytics_agent.agents.deps import AgentDeps
-from analytics_agent.agents.errors import TurnTimeoutError, UnexpectedTurnError
+from analytics_agent.agents.errors import (
+    DailyBudgetError,
+    ModelConfigError,
+    TurnTimeoutError,
+    UnexpectedTurnError,
+)
 from analytics_agent.agents.state import METRIC_OVERRIDES, ToolEnv, all_queries
 from analytics_agent.agents.tools import find_reports_core, run_query_core, save_report_core
 from analytics_agent.knowledge.golden_bucket import GoldenBucket
@@ -369,7 +375,6 @@ async def test_trace_keeps_the_answer_and_the_analysts_finding(deps: AgentDeps) 
         "status": "ok",
         "finding": "Levi's revenue was 6,212.85.",
         "metrics_used": ["revenue"],
-        "sql": LEVIS_SQL,
     }
     llm = ScriptedLlm(
         scripts={
@@ -392,8 +397,108 @@ async def test_trace_keeps_the_answer_and_the_analysts_finding(deps: AgentDeps) 
     assert output["attributes"]["answer"].startswith("Levi's revenue was $6,212.85.")
 
 
+async def test_result_table_is_attached_by_code_not_typed_by_the_model(deps: AgentDeps) -> None:
+    seen: list[str] = []
+
+    def orchestrator(request: LlmRequest) -> types.Part | str:
+        responses = [
+            part.function_response.response
+            for content in request.contents
+            for part in content.parts or []
+            if part.function_response and part.function_response.name == "data_analyst"
+        ]
+        if not responses:
+            return call("data_analyst", question="Levi's revenue")
+        seen.append(str(responses[-1]))
+        return "Done."
+
+    llm = ScriptedLlm(
+        scripts={
+            "orchestrator": orchestrator,
+            "data_analyst": [
+                call("run_query", sql=LEVIS_SQL, purpose="revenue"),
+                # The model types a wrong table; the rows of its query replace it.
+                call(
+                    "set_model_response",
+                    status="ok",
+                    finding="x",
+                    table_markdown="| brand | revenue |\n| Levi's | 9,999.99 |",
+                ),
+            ],
+        }
+    )
+
+    await ChatSession(runtime_for(deps, llm), USER).send("What was Levi's revenue?")
+
+    [result] = seen
+    assert "9,999.99" not in result
+    assert "| Levi's | 6212.85 |" in result
+
+
+async def test_analyst_instruction_carries_investigation_rules_only_when_asked(
+    deps: AgentDeps,
+) -> None:
+    def run(kind: str) -> ScriptedLlm:
+        return ScriptedLlm(
+            scripts={
+                "orchestrator": [
+                    call("data_analyst", question="Levi's revenue", kind=kind, metrics=["revenue"]),
+                    "Done.",
+                ],
+                "data_analyst": [call("set_model_response", status="ok", finding="x")],
+            }
+        )
+
+    lookup, investigation = run("lookup"), run("investigation")
+    await ChatSession(runtime_for(deps, lookup), USER).send("What was Levi's revenue?")
+    await ChatSession(runtime_for(deps, investigation), USER).send("Why did revenue fall?")
+
+    [short], [long] = (
+        lookup.instructions["data_analyst"],
+        investigation.instructions["data_analyst"],
+    )
+    assert "This request is an investigation" not in short
+    assert "This request is an investigation" in long
+    assert "churn_events" not in short  # the churn SQL pattern is not needed for revenue
+
+
+async def test_turn_is_refused_once_the_daily_token_budget_is_spent(tmp_path: Path) -> None:
+    deps = make_deps(tmp_path, daily_token_budget=1000)
+    deps.usage.add(USER, 1000)
+    llm = ScriptedLlm(scripts={"orchestrator": ["never reached"]})
+
+    with pytest.raises(DailyBudgetError, match="today's analysis budget"):
+        await ChatSession(runtime_for(deps, llm), USER).send("What was Levi's revenue?")
+
+    assert llm.instructions == {}  # no model call was made
+    other = ScriptedLlm(scripts={"orchestrator": ["Hello."]})
+    outcome = await ChatSession(runtime_for(deps, other), "ceo").send("Hi")
+    assert outcome.text.startswith("Hello.")  # the budget is per user
+
+
+async def test_provider_failure_inside_the_analyst_fails_the_turn_with_a_typed_error(
+    deps: AgentDeps,
+) -> None:
+    def no_credit(request: LlmRequest) -> types.Part:
+        raise genai_errors.ClientError(
+            402, {"error": {"code": 402, "message": "Your prepayment credits are depleted."}}
+        )
+
+    llm = ScriptedLlm(
+        scripts={
+            "orchestrator": [call("data_analyst", question="Levi's revenue"), "never reached"],
+            "data_analyst": no_credit,
+        }
+    )
+
+    with pytest.raises(ModelConfigError, match="no credit left"):
+        await ChatSession(runtime_for(deps, llm), USER).send("What was Levi's revenue?")
+
+    assert len(llm.instructions["orchestrator"]) == 1  # it was not asked to explain the error
+
+
 async def test_progress_reports_the_steps_of_both_agents(deps: AgentDeps) -> None:
-    result = {"status": "ok", "finding": "Levi's revenue was 6,212.85.", "sql": LEVIS_SQL}
+    result = {"status": "ok", "finding": "Levi's revenue was 6,212.85."}
     llm = ScriptedLlm(
         scripts={
             "orchestrator": [call("data_analyst", question="Levi's revenue"), "Done."],
@@ -438,7 +543,7 @@ async def test_analyst_gets_the_matching_playbook_and_the_retrieval_is_traced(
     deps: AgentDeps,
 ) -> None:
     deps.golden = GoldenBucket.load(PROJECT_ROOT / "knowledge" / "golden_bucket")
-    result = {"status": "ok", "finding": "Churn was flat.", "sql": LEVIS_SQL}
+    result = {"status": "ok", "finding": "Churn was flat."}
     llm = ScriptedLlm(
         scripts={
             "orchestrator": [
@@ -506,7 +611,7 @@ async def test_preference_follows_the_user_into_a_new_session(deps: AgentDeps) -
 
 
 async def test_refused_analysis_gets_no_definitions_footer(deps: AgentDeps) -> None:
-    refusal = {"status": "failed", "finding": "Columbia is outside the user's scope.", "sql": ""}
+    refusal = {"status": "failed", "finding": "Columbia is outside the user's scope."}
     llm = ScriptedLlm(
         scripts={
             "orchestrator": [

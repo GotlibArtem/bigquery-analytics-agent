@@ -181,7 +181,7 @@ sequenceDiagram
     BQ-->>G: rows
     G-->>A: compact result (top N rows + column sums)
   end
-  A-->>O: AnalysisResult{status, finding, table, metrics_used, caveats, sql}
+  A-->>O: AnalysisResult{status, finding, table (attached by code), metrics_used, caveats}
   O->>O: next plan step or synthesize
   O->>OG: draft answer
   OG->>OG: append "Definitions used" from metrics_used, grounding check, PII scrub
@@ -228,7 +228,7 @@ City and postal code are removed on purpose. **73% of cities have fewer than 10 
 | **Orchestrator** | Gemini Flash tier (prototype default: Flash-Lite, §7.2) | `data_analyst` (the Data Analyst as an `AgentTool`), `describe_dataset`, `set_metric_definition`, `set_preference`, `save_report`, `find_reports`, `get_report`, `delete_reports`; production adds MCP tools | Owns the conversation; plans multi-step analysis; writes reports |
 | **Data Analyst** | Same tier | `run_query` (through the SQL Guard) | Receives a typed `AnalysisRequest`, returns a typed `AnalysisResult`. The schema, data range, brand scope, metric definitions and the retrieved Trios are in its instruction, so it writes the final SQL without exploratory calls |
 
-**Typed hand-off.** The orchestrator calls the analyst with `AnalysisRequest {question, kind, metrics, date_from, date_to, group_by}`, where `kind` is `lookup` or `investigation`, and gets back `AnalysisResult {status, finding, findings, table_markdown, metrics_used, caveats, sql}` (`findings` holds what each breakdown of an investigation showed). ADK applies the output schema to the analyst's final answer only, so tools stay available during its loop. The typed result is what lets code act on the answer: `metrics_used` drives the "Definitions used" footer, and the query results recorded in session state drive the grounding check (§6.6).
+**Typed hand-off.** The orchestrator calls the analyst with `AnalysisRequest {question, kind, metrics, date_from, date_to, group_by}`, where `kind` is `lookup` or `investigation`, and gets back `AnalysisResult {status, finding, findings, table_query, table_markdown, metrics_used, caveats}` (`findings` holds what each breakdown of an investigation showed). The model does not type the table or the SQL: it names the query whose rows matter (`table_query`) and code attaches those rows as BigQuery returned them. Output tokens are the expensive ones, and a table that is not retyped cannot contain a mistyped digit (§7.7). ADK applies the output schema to the analyst's final answer only, so tools stay available during its loop. The typed result is what lets code act on the answer: `metrics_used` drives the "Definitions used" footer, and the query results recorded in session state drive the grounding check (§6.6).
 
 **One app, many users.** The agent tree is built once per process, the way Agent Engine deploys it. Nothing in it is per-user:
 
@@ -512,6 +512,8 @@ Learning preferences from behaviour, Memory Bank and the automated pipelines are
 | LLM calls | 12 | Every further tool call is refused; the model must answer with what it has |
 | LLM calls, hard cap | 16 per invocation (`RunConfig.max_llm_calls`) | The turn ends with a clear message |
 | Tool calls | 14 | Same as LLM calls |
+| Analyses (analyst runs) | 3 per turn | A fourth is refused: write the answer from the results in hand. An analysis is the dearest step of a turn |
+| Tokens per user | 2,000,000 per UTC day (configurable; about 150 lookups or 100 reports) | New questions are refused until the next day with a clear message; checked before any model call |
 | Failed SQL attempts | 3 | `run_query` is refused; the model explains what it tried |
 | BigQuery bytes | 2 GB per query | Rejected at dry-run |
 | Wall-clock time | 180 s per turn | The turn is stopped, traced as `timeout`, and the user is told to retry or narrow the question |
@@ -545,7 +547,7 @@ The stack trace of a bug goes to the structured log, not to the terminal. Unexpe
 - dry-run before every execution, `maximum_bytes_billed` on every job;
 - results truncated to the top rows, with column sums computed in code, before they reach the LLM;
 - long sessions are compacted (§7.5);
-- in production, Gemini context caching for the static instruction prefix.
+- in production, an explicitly created context cache for the instructions (the automatic cache does not apply at their size, §7.7).
 
 **What testing taught us** (measured 24–27 November 2026 on an AI Studio key): Flash often queued for 60–80 seconds and returned 503, while Flash-Lite answered in about a second. So the prototype defaults to Flash-Lite, with Flash as the fallback. About 3% of calls still failed after retries during load spikes; the agent reported them and the next attempt succeeded.
 
@@ -753,7 +755,7 @@ Model IDs and the fallback chain are configuration, not code. The design does no
 - **Long sessions:** ADK `EventsCompactionConfig` summarizes older events with the light model once the context passes a token threshold, so it keeps recent turns verbatim plus a rolling summary.
 - **Analyst isolation (§5.2):** raw rows and SQL retries never enter the orchestrator's context.
 - **Tool results** are truncated to the top rows plus column sums.
-- **Instructions** put the static part (rules, schema) first and the per-user part (scope, date, definitions) last, so the prefix is stable. Production adds Gemini context caching for it.
+- **Instructions** put the static part (rules, schema) first and the per-user part (scope, date, definitions) last, so the prefix is stable. That alone does not make it cacheable: the automatic cache needs a repeated prefix of 4,096 tokens and the instructions are about 3,000 (§7.7 has the measurement and what production does instead).
 
 ### 7.6 Deployment, access and environments
 
@@ -802,11 +804,11 @@ Network: Agent Engine and the gateway sit inside a VPC Service Controls perimete
 
 | Turn | LLM calls | Input tokens | Output tokens | BigQuery scanned |
 |---|---|---|---|---|
-| Lookup | 4 | 13,000 to 17,000 | 400 to 2,000 | about 7 MB |
-| "Why" question | 7 | about 36,000 | about 3,000 | 23 to 39 MB (3 to 4 queries, joins with customers) |
-| Report | 7 | about 33,000 | about 6,300 | about 26 MB (3 queries) |
+| Lookup | 4 | 11,000 to 14,000 | 400 to 1,200 | about 7 MB |
+| "Why" question | 7 | about 35,000, a third of it from cache | about 2,000 | 23 to 46 MB (4 queries, joins with customers) |
+| Report | 6 | 21,500 to 24,500 | about 3,000 | about 17 MB (2 queries) |
 
-Input tokens dominate: the instruction (schema, metric definitions, playbooks) is resent on each call. That prefix is static per user and day, which is what Gemini context caching is for in production. At the Flash-Lite list prices found in November 2026 a lookup costs about half a cent, a "why" question about 2 cents and a report about 2.5 cents; 200 executives at 20 turns a day come to roughly $800 a month on Flash-Lite and a few thousand on Flash before caching. The call-by-call breakdown, the per-scenario table and the levers are in [token-usage.md](token-usage.md). For 200 executives asking 20 questions a working day, BigQuery scans on the order of 1 TB a month on this dataset, about the size of the on-demand free tier; on a real warehouse the secure views would be partitioned by date and the byte limit per query (2 GB) is the control. The costs that actually need watching are the offline ones on the Pro tier (the judge, Trio promotion), which is why they are sampled and batched.
+Input tokens dominate: the instruction (schema, metric definitions, playbooks) is resent on each call. At the Flash-Lite list prices found in November 2026 a lookup costs about half a cent, a "why" question about 1.3 cents and a report about 1.5 cents; 200 executives at 20 turns a day come to roughly $620 a month on Flash-Lite. Three things brought it there from $820: the result table is attached by code instead of typed by the model, the analyst's instruction carries only what the request needs, and a report is held to two analyses. One thing did not work: the provider's automatic cache needs a repeated prefix of 4,096 tokens, the instructions are about 3,000, and making them longer to reach it raised the cost of a lookup by 45% in measurement. Production creates the cache explicitly instead, which is a deployment task. Cost is also bounded per user (a daily token budget) and watched in the evals (a cost ceiling per scenario). The call-by-call breakdown, the per-scenario table and the levers are in [token-usage.md](token-usage.md). For 200 executives asking 20 questions a working day, BigQuery scans on the order of 1 TB a month on this dataset, about the size of the on-demand free tier; on a real warehouse the secure views would be partitioned by date and the byte limit per query (2 GB) is the control. The costs that actually need watching are the offline ones on the Pro tier (the judge, Trio promotion), which is why they are sampled and batched.
 
 **Capacity.** Low concurrency by design (tens to hundreds of users). Agent Engine scales instances; the limits are Vertex AI throughput (provisioned throughput removes 429s under load) and BigQuery concurrent queries (not close at this volume). All per-turn state is keyed by invocation, so instances share nothing but the session store.
 
@@ -863,7 +865,8 @@ Setup instructions (both `uv` and `pip install -r requirements.txt`) and an exam
 - **Small groups and differencing.** The guard leaves out any group of fewer than k customers, but a threshold does not stop differencing: two allowed aggregates that differ by one customer (all of Ohio, and all of Ohio except 33-year-olds) reveal that customer by subtraction. Stopping that needs query auditing or noise (differential privacy) in the engine, which the prototype does not have. The group-size rules are a static analysis built on a parser: reviews kept finding bypasses until the rules were rebuilt (§6.2), and the prototype has no second layer behind them. In production the second layer is BigQuery's aggregation threshold policy on the views. Order ids and timestamps of in-scope orders remain visible, which is acceptable for a brand manager but is a linkage risk on public data (last item).
 - **Prototype shortcuts in the code.** Access scopes are read from `config/users.yaml` once and cached for the life of the process, so revoking a brand needs a restart (production reads them per request from the identity provider). The plugins reach into a few private ADK attributes (the invocation context of a callback, the parent invocation id) to tie the analyst's nested run to the user's turn; the dependency is pinned below ADK 2.16 for that reason. Shared lookups (data bounds, persona file) are cached without locks, which is safe for the single-user CLI and would need a lock or per-request loading behind a server.
 - **Model availability during testing.** Measured: 4 LLM calls per lookup, 7 per "why" question, 6 to 8 per report. About 3% of calls failed during load spikes and were reported as "try again"; Flash was too slow to be more than a fallback. Vertex AI is a configuration switch away (§7.2).
-- **Smaller models and complex questions.** Flash-Lite needs more guidance than a larger model and does not always follow it. In the final three-run eval pass (51 of 54 runs passed) it once worked out a percentage itself instead of asking SQL for it and once needed an extra query; earlier passes on the same day also showed a mistyped digit, a rate shown with false precision and a skipped report heading. The grounding check listed each wrong figure in the answer as not verified, and what could be moved into code was (rates and changes computed in SQL, the change between column totals returned by the query tool). Production would use Flash for the analyst and keep the same code-side checks.
+- **Cost.** Measured and bounded, but not yet minimal: the instructions are paid in full on every call because they are below the provider's caching minimum, and a lookup takes four model calls where three would do. Both remaining steps are described with their expected gain in [token-usage.md](token-usage.md).
+- **Smaller models and complex questions.** Flash-Lite needs more guidance than a larger model and does not always follow it. In the final three-run eval pass (48 of 54 runs passed) it worked out a figure itself in three runs, applied a user's metric definition too broadly in one, and twice took more steps than allowed; earlier passes also showed a mistyped digit and a skipped report heading. The grounding check and the reference queries caught the wrong figures, and what could be moved into code was (rates and changes computed in SQL, totals and their change returned by the query tool, the result table attached by code). Production would use Flash for the analyst and keep the same code-side checks.
 - **Lexical retrieval.** TF-IDF finds a Trio when the question shares words with it. A paraphrase with no words in common ("are we bleeding customers?") is missed; that is what embeddings are for in production. A wrong Trio is the less likely failure, since nothing is returned below the threshold.
 - **Investigations are bounded, not exhaustive.** Up to four breakdowns along the dimensions the data has. The answer says what was checked and what the data cannot explain; it does not claim a cause the breakdowns do not show.
 - **Judge drift in auto-promotion.** This is mitigated by the human audit sample and the agreement tracking.

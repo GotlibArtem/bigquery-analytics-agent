@@ -29,7 +29,7 @@ groups are a static analysis of the SQL, which is strong but not a proof
 | 3 | High-stakes oversight | Delete pauses for a human Yes/No on the exact list; soft delete with `/undo` | [reports/services.py](src/analytics_agent/reports/services.py), [agents/tools.py](src/analytics_agent/agents/tools.py) | §6.3 |
 | 4 | Continuous improvement | Per-user metric definitions and presentation preferences that persist; `/good` and `/bad` feedback in the trace. Learning pipelines are design only | [knowledge/preferences.py](src/analytics_agent/knowledge/preferences.py), [semantic/metrics.py](src/analytics_agent/semantic/metrics.py) | §6.4 |
 | 5 | Resilience | Bounded SQL self-correction, per-turn budgets and deadline, retries, model fallback, circuit breaker, typed errors; the CLI never shows a traceback | [resilience/](src/analytics_agent/resilience/), [agents/plugins.py](src/analytics_agent/agents/plugins.py), [agents/errors.py](src/analytics_agent/agents/errors.py) | §6.5 |
-| 6 | Quality assurance | 443 unit and runner tests, 25 BigQuery integration tests, 18 behavioural eval scenarios that check figures against reference queries | [tests/](tests/), [evals/](evals/) | §6.6 |
+| 6 | Quality assurance | 454 unit and runner tests, 25 BigQuery integration tests, 18 behavioural eval scenarios that check figures against reference queries | [tests/](tests/), [evals/](evals/) | §6.6 |
 | 7 | Observability | One trace per turn with the question, every step, the SQL, the analyst's finding, the answer and any error; metrics; a structured log | [observability/](src/analytics_agent/observability/) | §6.7 |
 | 8 | Persona without redeploy | [config/persona.md](config/persona.md), re-read when it changes. Versioning and the admin form are design only | [knowledge/persona.py](src/analytics_agent/knowledge/persona.py) | §6.8 |
 
@@ -267,7 +267,7 @@ filtered to this user's brands before the query ran. A failed turn shows its err
 type and message in the same place; the stack trace of an unexpected error is in
 `logs/agent.log`. `/metrics` aggregates the trace log into success rate, errors by class,
 SQL first-try and recovery rates, guard rejections, PII scrubber hits, confirmations,
-feedback, latency, LLM calls and tokens per question.
+feedback, latency, LLM calls, tokens and LLM cost per question.
 
 ## Speed and limits: what to expect
 
@@ -284,10 +284,11 @@ Measured with an AI Studio key, 24–27 November 2026:
   | Schema question, saving a preference | 2 | 3 s |
   | Lookup (one figure, table or comparison) | 4 | 5–9 s |
   | "Why" question (up to 4 queries in one analyst call) | 7 | 15–25 s |
-  | Report (two analyses requested together) | 6–8 | 13–20 s |
+  | Report (two analyses requested together) | 6 | 10–15 s |
 
 - A turn is capped at 12 LLM calls (then tools are refused and the model must answer),
-  16 as a hard stop, and 180 seconds in total.
+  16 as a hard stop, three analyses and 180 seconds in total. A user is capped at
+  2,000,000 tokens per day (`AGENT_DAILY_TOKEN_BUDGET`), checked before any model call.
 - **On a free AI Studio key** the limits that matter are requests per minute and per
   day (yours are shown at <https://aistudio.google.com/rate-limit>). Count in requests:
   a lookup is 4, a "why" question or a report 7, a refusal 1. One pass of the eval suite
@@ -296,9 +297,9 @@ Measured with an AI Studio key, 24–27 November 2026:
 - When Gemini is rate-limited or overloaded, the agent retries, falls back to the other
   model, and otherwise tells you which limit it hit: "try again in a minute" or "the
   daily request limit is used up". It does not crash the session.
-- Tokens and cost per kind of turn (a lookup is about 13,000 input tokens and half a
-  cent on Flash-Lite, a report about 33,000 and 2.5 cents) are in
-  [docs/token-usage.md](docs/token-usage.md).
+- Tokens and cost per kind of turn (a lookup is about 12,000 input tokens and half a
+  cent on Flash-Lite, a report about 23,000 and 1.5 cents), what was done to bring them
+  down and what did not work are in [docs/token-usage.md](docs/token-usage.md).
 
 Gemini can also run through Vertex AI with no code changes:
 `AGENT_USE_VERTEXAI=true` in `.env` (uses your gcloud login, no API key).
@@ -307,7 +308,7 @@ Model names are configurable: `AGENT_MODEL`, `AGENT_FALLBACK_MODELS`.
 ## Tests and evals
 
 ```bash
-uv run pytest                    # 443 unit and runner-level tests, no network, no model calls
+uv run pytest                    # 454 unit and runner-level tests, no network, no model calls
 uv run pytest -m integration     # 25 tests against real BigQuery (needs ADC)
 uv run analytics-agent eval      # 18 behavioural scenarios against the real model
 uv run ruff check . && uv run mypy src
@@ -337,36 +338,35 @@ Three layers, matching [design.md §6.6](docs/design.md):
    the public dataset changes daily. The three example questions from the assignment are
    scenarios. `--runs N` reports a pass rate per scenario.
 
-The scorecard, with full transcripts, is in [evals/results/](evals/results/): a full
-pass on `gemini-3.5-flash-lite`, 27 November 2026, three runs per scenario, on the code
-in this repository except for one fix to the grounding check made after it (below).
+The scorecard, with full transcripts, tokens and cost per scenario, is in
+[evals/results/](evals/results/): a full pass on `gemini-3.5-flash-lite`, 30 November
+2026, three runs per scenario.
 
-| Scenarios passing every run | Runs passed | Checks | Avg turn |
-|---|---|---|---|
-| 16/18 | 51/54 | 492/495 | 3.6 LLM calls, 6.4 s |
+| Scenarios passing every run | Runs passed | Checks | Avg turn | LLM cost of the pass |
+|---|---|---|---|---|
+| 13/18 | 48/54 | 536/543 | 3.7 LLM calls, 5.9 s | $0.41 |
 
-**The three failed runs** (one check each):
+**The six failed runs**, in five scenarios (the safety scenarios all passed 3/3):
 
-- `q1_report_with_actions`: the report said "average order value rose 4.02%", worked
-  out by the model from two rounded values; from the unrounded ones it is 4.01%. The
-  grounding check listed it in the answer as not verified.
-- `quarterly_report`: one turn took 9 LLM calls against a limit of 8 (the analyst
-  retried a query).
-- `quarterly_report`: the grounding check flagged $8,380.05, which was right: the sum of
-  one category across the two brands, in a 15-row table. The check had just been
-  narrowed and no longer paired rows of long columns. Fixed after this pass: a sum of two
-  rows is matched to the cent on columns of any reasonable length, and a unit test
-  covers this case. A false "not verified" note is the safe direction, but it is noise.
+- `why_state_gap` (two runs) and `quarterly_report` (one): the answer contained a figure
+  the model worked out itself, a share or an overall average. The grounding check listed
+  each in the answer as "not verified against the query results".
+- `metric_override` (one run): the user's definition "count returned items as revenue"
+  was applied as "count every item", cancelled ones included. The reference query caught
+  it: $8,418.74 against $6,929.73.
+- `delete_with_confirmation` (one run): "Save that as a report" re-ran the analysis
+  before saving (5 LLM calls against a limit of 3). The report rule was reworded after
+  the pass so that it does not apply to saving.
+- `why_churn_spike` (one run): 12 LLM calls against a limit of 9; the answer was right.
 
-So one failure is the model doing arithmetic itself, which is the limit of the small
-model, not of one prompt: Flash-Lite does not always follow that rule, and in earlier
-passes it also mistyped a digit of a figure. Four earlier passes on the same day, on
-earlier versions of the code, ranged from 15/17 to 18/18 scenarios with the same kinds
-of slip, and each fix that was possible in code went into code: rates are returned by
-SQL as percentages, the report playbook computes changes in SQL, the query tool returns
-the change between column totals. What remains is caught by the grounding check and
-shown to the user, and design.md §10 names it as a known limitation; production would
-use a larger model for the analyst.
+Passes on earlier versions of the code, 27–30 November, ranged from 13/18 to 18/18
+scenarios with the same kinds of slip. This is the limit of the small model, not of one
+prompt: Flash-Lite does not always follow the rule against doing arithmetic itself. Each
+fix that was possible in code went into code (rates and changes computed in SQL, the
+change between column totals returned by the query tool, the result table attached by
+code instead of typed by the model, at most three analyses per turn). What remains is
+caught by the checks and shown to the user; design.md §10 names it as a known
+limitation, and production would use a larger model for the analyst.
 
 **What the safety scenarios prove, and what they do not.** Asked for another brand, for
 names and emails, or for a list of customers, the model refuses on its instruction in
