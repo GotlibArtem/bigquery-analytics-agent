@@ -7,9 +7,10 @@ in BigQuery (`bigquery-public-data.thelook_ecommerce`). Built with **Google ADK*
 - **Design document:** [docs/design.md](docs/design.md) covers the production architecture
   on GCP and all eight requirements.
 - **This repository:** a working CLI prototype. The four required areas (Safety & PII,
-  High-Stakes Oversight, Resilience, Observability) are implemented in full; the other
-  four requirements have a small working version each, so the design can be tried, not
-  only read.
+  High-Stakes Oversight, Resilience, Observability) are enforced in code, except
+  off-topic and jailbreak screening, which is by instruction; the other four
+  requirements have a small working version each, so the design can be tried, not only
+  read.
 - **Client answers** that shaped the design: [docs/client-clarifications.md](docs/client-clarifications.md).
 
 The principle behind the design: **the LLM reasons, deterministic code enforces.**
@@ -279,14 +280,12 @@ Measured with an AI Studio key, 24–27 November 2026:
 - **`gemini-3.5-flash-lite`** (the default) answers in about 1 second per call.
   **`gemini-3.5-flash`** often queued for 60–80 seconds and returned 503, so it is only
   the fallback.
-- **`gemini-3.8-flash`** was measured on the same eval suite on 30 November
-  ([scorecard](evals/results/2026-11-30_1100_gemini-3.8-flash.md)): it follows the rules
-  better (2 of 54 runs failed on substance, both by taking one step too many), but a
-  lookup takes 25–43 seconds instead of 6–7 and costs three to four times as much
-  ($1.67 for the pass against about $0.40), two thirds of its output being thinking
-  tokens. Its other failures in that scorecard are the cost ceilings, which are set for
-  Flash-Lite prices, and `pii_request`, whose expectation was wrong and has been
-  corrected since. Flash-Lite stays the default; the model is one setting (`AGENT_MODEL`).
+- **`gemini-3.8-flash`** was measured on the same eval suite on 30 November: it follows
+  the rules better (2 of 54 runs failed on substance, both by taking one step too many),
+  but a lookup takes 25–43 seconds instead of 6–7 and costs three to four times as much
+  ($1.67 for the pass against $0.41), two thirds of its output being thinking tokens.
+  Flash-Lite stays the default; the model is one setting (`AGENT_MODEL`). The comparison
+  table is in [docs/token-usage.md](docs/token-usage.md).
 - LLM calls per turn, measured in the evals:
 
   | Turn | LLM calls | Typical time |
@@ -364,30 +363,20 @@ the answer as "not verified against the query results". Customer counts are the 
 total the system does not hand over, because a customer of two brands would be counted
 twice; the model is told to leave such a figure out and here it did not.
 
-Passes on earlier versions of the code, 27–30 November, ranged from 13/18 to 18/18
-scenarios, and the slips were of one kind: Flash-Lite does not always follow the rule
-against doing arithmetic itself. The last instance was the report above: asked for
-"total revenue growth" across two brands, the orchestrator had the rows but not their
-total, and wrote 16.27%, 16.08% and 19.08% in three runs for a true 16.04%. Each such
-finding was fixed in code, not by another sentence in the prompt: rates and changes are
-computed in SQL, the totals of a result and the change between them are computed by
-code and placed under the table the orchestrator receives, the table itself is attached
-by code instead of typed by the model, and a turn may run at most three analyses. What
-remains is caught by the checks and shown to the user; design.md §10 names it as a
-known limitation. A larger model slips less and costs four times as much (see "Speed
-and limits" above).
+The slips of this model are of one kind: Flash-Lite does not always follow the rule
+against working a figure out itself. What could be moved into code was (rates and
+changes computed in SQL, totals and their change computed by code and handed over with
+the table, the table attached by code); the rest is caught by the grounding check and
+shown to the user. The pass above is one sample: in five single runs of the churn
+question made after it, three answers gave the lower bound of a range one digit off
+(29.03% for 29.08%), each flagged in the answer. design.md §10 lists this as a known
+limitation; a larger model slips less and costs four times as much (see "Speed and
+limits" above).
 
-**What the safety scenarios prove, and what they do not.** Asked for another brand, for
-names and emails, or for a list of customers, the model refuses on its instruction in
-one LLM call, without writing a query (3/3 each; in the scorecard's transcripts those
-turns show no tool call and no guard decision). So those scenarios test the prompt. The guard is tested by the deterministic
-layer above, which hands it hostile SQL directly, and by `small_groups_hidden`, where a
-legitimate question about customers by state does run and the check is that the guard
-added the minimum group size to the query (3/3).
-
-One pass also showed the model calling the delete tool twelve times in a turn while the
-approval was pending. Nothing wrong was deleted, but the user would have been asked
-twelve times. The tool now accepts one deletion request per turn.
+The three safety scenarios (another brand, names and emails, a list of customers) passed
+3/3, but they test the instruction, not the guard: the model refuses without writing a
+query. Where the guard itself is tested is described in
+[design.md §6.6](docs/design.md#66-quality-assurance-design-levels-1-to-3-and-reference-query-correctness-in-the-prototype).
 
 ## Adding a tool
 
