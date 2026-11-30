@@ -6,6 +6,10 @@ from analytics_agent.exceptions import AppError
 class QueryInvalidError(AppError):
     """BigQuery rejected the SQL (syntax, unknown column, type error). The agent can fix it."""
 
+    # For the operator's trace, when the message above is generic: what kind of failure
+    # and where in the query, never the value BigQuery quotes (it comes from a row).
+    reason: str = ""
+
 
 class QueryTooExpensiveError(AppError):
     """The dry-run estimate is above the byte budget. The agent should aggregate or filter."""

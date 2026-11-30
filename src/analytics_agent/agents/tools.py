@@ -132,9 +132,10 @@ def run_query_core(env: ToolEnv, sql: str, purpose: str) -> ToolResult:
             labels={"user_id": env.user_id, "trace_id": env.invocation_id},
         )
     except AppError as exc:
-        # The operator's trace keeps BigQuery's own words; the model gets exc's message,
-        # which for a run-time failure is generic (its text can quote row values).
-        tracer.finish(span, "error", code=exc.code, reason=redact(str(exc.__cause__ or exc)))
+        # The trace says why: the message the model gets, or for a run-time failure
+        # (generic message) the kind and position without the value BigQuery quoted.
+        reason = getattr(exc, "reason", "") or str(exc)
+        tracer.finish(span, "error", code=exc.code, reason=redact(reason))
         return error_result(exc)
     tracer.finish(
         span,

@@ -38,7 +38,13 @@ SMALL_GROUPS_NOTE = (
     "_Groups of fewer than {k} customers are left out to protect individuals, so shares "
     "and totals by customer attribute may not cover every customer._"
 )
-SMALL_GROUPS_MENTION = re.compile(r"fewer than \d+ customers", re.IGNORECASE)
+# The model said it itself: the group size together with what happened to such groups,
+# in one sentence. "Fewer than 20 customers bought it" is not that.
+LEFT_OUT = r"(?:left out|not shown|excluded|omitted|hidden|removed|suppressed)"
+SMALL_GROUP = r"(?:fewer|less) than \d+ customers"
+SMALL_GROUPS_MENTION = re.compile(
+    rf"{SMALL_GROUP}[^.\n]*{LEFT_OUT}|{LEFT_OUT}[^.\n]*{SMALL_GROUP}", re.IGNORECASE
+)
 
 
 def finalize_answer(deps: AgentDeps, text: str, state: StateLike, invocation_id: str) -> str:

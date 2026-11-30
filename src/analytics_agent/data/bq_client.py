@@ -31,7 +31,6 @@ from analytics_agent.data.exceptions import (
 )
 from analytics_agent.exceptions import AppError
 from analytics_agent.guard.sql_guard import GuardedQuery
-from analytics_agent.observability.tracing import redact
 from analytics_agent.resilience.circuit_breaker import CircuitBreaker
 from analytics_agent.resilience.retry import RetryPolicy, call_with_retry
 from analytics_agent.settings import MIN_SALT_LENGTH, Settings
@@ -167,8 +166,10 @@ class BigQueryRunner:
         except gexc.BadRequest as exc:
             if "bytes billed" in str(exc):
                 raise
-            logger.warning("bigquery_query_failed_at_run_time", extra={"reason": redact(str(exc))})
-            raise QueryInvalidError(RUNTIME_ERROR_MESSAGE) from exc
+            error = QueryInvalidError(RUNTIME_ERROR_MESSAGE)
+            error.reason = value_free_reason(getattr(exc, "message", str(exc)))
+            logger.warning("bigquery_query_failed_at_run_time", extra={"reason": error.reason})
+            raise error from exc
         columns = tuple(field.name for field in rows.schema)
         records = [{key: to_jsonable(value) for key, value in row.items()} for row in rows]
 
@@ -220,6 +221,29 @@ class BigQueryRunner:
                 f"{self.max_bytes_billed / 1e6:,.0f} MB limit. Aggregate or filter more, "
                 "for example by a narrower date range."
             )
+
+
+# A run-time failure quotes the value it choked on, and that value is row data: with
+# CAST(CONCAT(state, age, gender) AS INT64) it is one customer's attributes. Only the
+# kind of failure, when it is one of these, and the position in the query are kept.
+VALUE_START = re.compile(r"[:\"'`]")
+KNOWN_FAILURE = re.compile(
+    r"(Bad \w+ value|Invalid \w+(?: \w+){0,2}|division by zero|Could not cast literal"
+    r"|Could not parse|Failed to parse input string|\w+ overflow)",
+    re.IGNORECASE,
+)
+QUERY_POSITION = re.compile(r"\[\d+:\d+\]")
+
+
+def value_free_reason(message: str) -> str:
+    kind = VALUE_START.split(message, maxsplit=1)[0].strip()
+    position = QUERY_POSITION.search(message)
+    parts = [
+        kind if KNOWN_FAILURE.fullmatch(kind) else "run-time error",
+        f"at {position.group(0)}" if position else "",
+        "(the value BigQuery quoted is withheld)",
+    ]
+    return " ".join(part for part in parts if part)
 
 
 RUNTIME_ERROR_MESSAGE = (

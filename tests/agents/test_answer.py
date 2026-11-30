@@ -36,3 +36,15 @@ def test_finalize_answer_query_without_customer_attributes_gets_no_note(deps: Ag
     final = finalize_answer(deps, "Levi's made $6,212.85.", env.state, "turn-1")
 
     assert "left out" not in final
+
+
+def test_finalize_answer_group_size_mentioned_in_another_sense_still_gets_the_note(
+    deps: AgentDeps,
+) -> None:
+    env = env_for(deps, user_id="ceo")
+    run_query_core(env, BY_STATE_SQL, "buyers by state")
+    text = "Fewer than 20 customers bought it in Ohio."
+
+    final = finalize_answer(deps, text, env.state, "turn-1")
+
+    assert "Groups of fewer than 5 customers are left out" in final

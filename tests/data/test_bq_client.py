@@ -13,7 +13,7 @@ import pytest
 from google.api_core import exceptions as gexc
 from pydantic import SecretStr
 
-from analytics_agent.data.bq_client import BigQueryRunner
+from analytics_agent.data.bq_client import BigQueryRunner, value_free_reason
 from analytics_agent.data.exceptions import (
     BigQueryUnavailableError,
     QueryInvalidError,
@@ -225,6 +225,41 @@ def test_run_error_raised_while_executing_does_not_carry_the_engine_text() -> No
     detail = str(exc_info.value)
     assert "Ohio" not in detail
     assert "SAFE_CAST" in detail
+
+
+def test_run_error_raised_while_executing_keeps_kind_and_position_for_the_trace(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # CAST(CONCAT(state, age, gender, ...) AS INT64): the quoted value is one customer.
+    error = gexc.BadRequest("Bad int64 value: Acre|43|M|Search|2024-09-01; error at [3:7]")
+    client = FakeClient(executions=[error])
+
+    with caplog.at_level("WARNING"), pytest.raises(QueryInvalidError) as exc_info:
+        make_runner(client).run(guarded(), labels={})
+
+    reason = exc_info.value.reason
+    assert reason == "Bad int64 value at [3:7] (the value BigQuery quoted is withheld)"
+    logged = " ".join(str(vars(record)) for record in caplog.records)
+    assert "Acre" not in reason + logged
+    assert "Bad int64 value at [3:7]" in logged
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Invalid date: 'Acre-43'", "Invalid date (the value BigQuery quoted is withheld)"),
+        ("division by zero: 43 / 0", "division by zero (the value BigQuery quoted is withheld)"),
+        # A wording this code does not know: nothing of it is kept.
+        (
+            "Acre 43 M Search cannot be used here",
+            "run-time error (the value BigQuery quoted is withheld)",
+        ),
+        ("Acre|43|M: not a number", "run-time error (the value BigQuery quoted is withheld)"),
+    ],
+    ids=["quoted-value", "division", "unknown-wording", "value-before-the-colon"],
+)
+def test_value_free_reason_never_keeps_what_follows_the_kind(message: str, expected: str) -> None:
+    assert value_free_reason(message) == expected
 
 
 def test_run_bad_request_is_not_retried_and_does_not_trip_breaker() -> None:

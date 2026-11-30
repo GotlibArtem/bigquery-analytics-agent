@@ -105,25 +105,42 @@ def test_run_query_empty_result_hints_to_check_filters(deps: AgentDeps) -> None:
     assert "Check the filters" in result["hint"]
 
 
-def test_run_query_failed_in_bigquery_keeps_the_reason_in_the_trace_not_in_the_reply(
+def test_run_query_failed_at_run_time_traces_the_kind_and_position_without_the_value(
     deps: AgentDeps,
 ) -> None:
     class FailingBigQuery(FakeBigQuery):
         def run(self, query: GuardedQuery, labels: dict[str, str]) -> QueryResult:
-            try:
-                raise ValueError("Bad double value: N/A; error in CAST at [3:7]")
-            except ValueError as exc:
-                raise QueryInvalidError("BigQuery rejected the query while running it.") from exc
+            error = QueryInvalidError("BigQuery rejected the query while running it.")
+            error.reason = "Bad int64 value at [3:7] (the value BigQuery quoted is withheld)"
+            raise error
 
     deps.bigquery = FailingBigQuery()  # type: ignore[assignment]
 
     result = run_query_core(env_for(deps), LEVIS_SQL, "revenue")
 
-    assert result["code"] == "QueryInvalidError"
-    assert "Bad double value" not in str(result)
+    assert result == {
+        "status": "error",
+        "code": "QueryInvalidError",
+        "detail": "BigQuery rejected the query while running it.",
+    }
     [span] = [s for s in load_spans(deps.tracer.path) if s["name"] == "bigquery"]
     assert span["status"] == "error"
-    assert span["attributes"]["reason"] == "Bad double value: N/A; error in CAST at [3:7]"
+    assert span["attributes"]["reason"].startswith("Bad int64 value at [3:7]")
+
+
+def test_run_query_rejected_before_running_traces_the_message_the_model_got(
+    deps: AgentDeps,
+) -> None:
+    class FailingBigQuery(FakeBigQuery):
+        def run(self, query: GuardedQuery, labels: dict[str, str]) -> QueryResult:
+            raise QueryInvalidError("BigQuery rejected the query: Unrecognized name: revenu")
+
+    deps.bigquery = FailingBigQuery()  # type: ignore[assignment]
+
+    result = run_query_core(env_for(deps), LEVIS_SQL, "revenue")
+
+    [span] = [s for s in load_spans(deps.tracer.path) if s["name"] == "bigquery"]
+    assert span["attributes"]["reason"] == result["detail"]
 
 
 def test_run_query_returns_change_between_totals_of_one_measure(deps: AgentDeps) -> None:
