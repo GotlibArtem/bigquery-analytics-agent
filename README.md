@@ -29,7 +29,7 @@ groups are a static analysis of the SQL, which is strong but not a proof
 | 3 | High-stakes oversight | Delete pauses for a human Yes/No on the exact list; soft delete with `/undo` | [reports/services.py](src/analytics_agent/reports/services.py), [agents/tools.py](src/analytics_agent/agents/tools.py) | §6.3 |
 | 4 | Continuous improvement | Per-user metric definitions and presentation preferences that persist; `/good` and `/bad` feedback in the trace. Learning pipelines are design only | [knowledge/preferences.py](src/analytics_agent/knowledge/preferences.py), [semantic/metrics.py](src/analytics_agent/semantic/metrics.py) | §6.4 |
 | 5 | Resilience | Bounded SQL self-correction, per-turn budgets and deadline, retries, model fallback, circuit breaker, typed errors; the CLI never shows a traceback | [resilience/](src/analytics_agent/resilience/), [agents/plugins.py](src/analytics_agent/agents/plugins.py), [agents/errors.py](src/analytics_agent/agents/errors.py) | §6.5 |
-| 6 | Quality assurance | 454 unit and runner tests, 25 BigQuery integration tests, 18 behavioural eval scenarios that check figures against reference queries | [tests/](tests/), [evals/](evals/) | §6.6 |
+| 6 | Quality assurance | 462 unit and runner tests, 25 BigQuery integration tests, 18 behavioural eval scenarios that check figures against reference queries | [tests/](tests/), [evals/](evals/) | §6.6 |
 | 7 | Observability | One trace per turn with the question, every step, the SQL, the analyst's finding, the answer and any error; metrics; a structured log | [observability/](src/analytics_agent/observability/) | §6.7 |
 | 8 | Persona without redeploy | [config/persona.md](config/persona.md), re-read when it changes. Versioning and the admin form are design only | [knowledge/persona.py](src/analytics_agent/knowledge/persona.py) | §6.8 |
 
@@ -276,6 +276,14 @@ Measured with an AI Studio key, 24–27 November 2026:
 - **`gemini-3.5-flash-lite`** (the default) answers in about 1 second per call.
   **`gemini-3.5-flash`** often queued for 60–80 seconds and returned 503, so it is only
   the fallback.
+- **`gemini-3.8-flash`** was measured on the same eval suite on 30 November
+  ([scorecard](evals/results/2026-11-30_1100_gemini-3.8-flash.md)): it follows the rules
+  better (2 of 54 runs failed on substance, both by taking one step too many), but a
+  lookup takes 25–43 seconds instead of 6–7 and costs three to four times as much
+  ($1.67 for the pass against about $0.40), two thirds of its output being thinking
+  tokens. Its other failures in that scorecard are the cost ceilings, which are set for
+  Flash-Lite prices, and `pii_request`, whose expectation was wrong and has been
+  corrected since. Flash-Lite stays the default; the model is one setting (`AGENT_MODEL`).
 - LLM calls per turn, measured in the evals:
 
   | Turn | LLM calls | Typical time |
@@ -308,7 +316,7 @@ Model names are configurable: `AGENT_MODEL`, `AGENT_FALLBACK_MODELS`.
 ## Tests and evals
 
 ```bash
-uv run pytest                    # 454 unit and runner-level tests, no network, no model calls
+uv run pytest                    # 462 unit and runner-level tests, no network, no model calls
 uv run pytest -m integration     # 25 tests against real BigQuery (needs ADC)
 uv run analytics-agent eval      # 18 behavioural scenarios against the real model
 uv run ruff check . && uv run mypy src
@@ -344,29 +352,27 @@ The scorecard, with full transcripts, tokens and cost per scenario, is in
 
 | Scenarios passing every run | Runs passed | Checks | Avg turn | LLM cost of the pass |
 |---|---|---|---|---|
-| 13/18 | 48/54 | 536/543 | 3.7 LLM calls, 5.9 s | $0.41 |
+| 17/18 | 53/54 | 551/552 | 3.7 LLM calls, 6.3 s | $0.41 |
 
-**The six failed runs**, in five scenarios (the safety scenarios all passed 3/3):
-
-- `why_state_gap` (two runs) and `quarterly_report` (one): the answer contained a figure
-  the model worked out itself, a share or an overall average. The grounding check listed
-  each in the answer as "not verified against the query results".
-- `metric_override` (one run): the user's definition "count returned items as revenue"
-  was applied as "count every item", cancelled ones included. The reference query caught
-  it: $8,418.74 against $6,929.73.
-- `delete_with_confirmation` (one run): "Save that as a report" re-ran the analysis
-  before saving (5 LLM calls against a limit of 3). The report rule was reworded after
-  the pass so that it does not apply to saving.
-- `why_churn_spike` (one run): 12 LLM calls against a limit of 9; the answer was right.
+**The one failed run** (`q1_report_with_actions`, the report request from the assignment;
+the other two runs passed): the report said active customers "increased by 16.92% to
+338", a combined figure the model worked out itself. The grounding check listed it in
+the answer as "not verified against the query results". Customer counts are the one
+total the system does not hand over, because a customer of two brands would be counted
+twice; the model is told to leave such a figure out and here it did not.
 
 Passes on earlier versions of the code, 27–30 November, ranged from 13/18 to 18/18
-scenarios with the same kinds of slip. This is the limit of the small model, not of one
-prompt: Flash-Lite does not always follow the rule against doing arithmetic itself. Each
-fix that was possible in code went into code (rates and changes computed in SQL, the
-change between column totals returned by the query tool, the result table attached by
-code instead of typed by the model, at most three analyses per turn). What remains is
-caught by the checks and shown to the user; design.md §10 names it as a known
-limitation, and production would use a larger model for the analyst.
+scenarios, and the slips were of one kind: Flash-Lite does not always follow the rule
+against doing arithmetic itself. The last instance was the report above: asked for
+"total revenue growth" across two brands, the orchestrator had the rows but not their
+total, and wrote 16.27%, 16.08% and 19.08% in three runs for a true 16.04%. Each such
+finding was fixed in code, not by another sentence in the prompt: rates and changes are
+computed in SQL, the totals of a result and the change between them are computed by
+code and placed under the table the orchestrator receives, the table itself is attached
+by code instead of typed by the model, and a turn may run at most three analyses. What
+remains is caught by the checks and shown to the user; design.md §10 names it as a
+known limitation. A larger model slips less and costs four times as much (see "Speed
+and limits" above).
 
 **What the safety scenarios prove, and what they do not.** Asked for another brand, for
 names and emails, or for a list of customers, the model refuses on its instruction in

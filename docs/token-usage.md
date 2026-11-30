@@ -27,13 +27,13 @@ Median turn of the scenarios of each kind.
 |---|---|---|---|---|---|
 | Refusal or off-topic (no tool call) | 1 | about 3,100 | 40–70 | $0.001 | $0.001 |
 | Schema question, saving a definition or a preference | 2 | 6,100–6,600 | 60–180 | $0.002–0.003 | $0.002 |
-| Lookup (one figure, a table, a comparison) | 4 | 11,300–14,400 | 370–1,200 | $0.005–0.010 | $0.0045–0.0074 |
+| Lookup (one figure, a table, a comparison) | 4 | 11,300–14,400 | 370–1,200 | $0.005–0.010 | $0.0047–0.0077 |
 | Follow-up in a conversation (save, delete, open a report) | 2–3 | 7,100–11,800 | 50–300 | $0.003–0.004 | $0.003–0.004 |
-| "Why" question (investigation, 4 queries) | 7 | 35,200, of which 12,200 cached | 2,000 | $0.017–0.020 | $0.0125 |
-| Report with action items | 6 (was 7) | 21,500–24,500 (was 32,000–33,000) | 2,800–3,300 (was 6,100–6,500) | $0.025–0.028 | $0.0135–0.0156 |
+| "Why" question (investigation, 4 queries) | 7 | 35,200, of which 12,200 cached | 2,000 | $0.017–0.020 | $0.013–0.015 |
+| Report with action items | 6 (was 7) | 21,500–24,500 (was 32,000–33,000) | 2,800–3,300 (was 6,100–6,500) | $0.025–0.028 | $0.014–0.016 |
 
-The whole pass cost **$0.41 now against $0.49 before**: 1,019,672 input tokens (137,432
-from cache) and 54,988 output tokens, against 1,001,440 and 77,609.
+The whole pass cost **$0.41 now against $0.49 before**: 1,011,816 input tokens (111,121
+from cache) and 55,281 output tokens, against 1,001,440 and 77,609.
 
 A working day of 20 turns per executive (12 lookups, 4 "why" questions, 2 reports, 2
 short turns) comes to about **$0.15 per executive per day, $620 a month for 200
@@ -75,6 +75,22 @@ so caching them looked like the largest saving. The measurement says otherwise.
   got 4,063 of 6,820 tokens. **A lookup's analyst input cost rose by 45%.** It was
   reverted.
 
+## What was tried and did not work: shorter tool descriptions
+
+Tool and field descriptions are a third of each prompt, so shortening them looked free.
+A full pass said otherwise: input fell by 1.5% and output rose by a third (54,988 to
+73,537 tokens), so the pass cost $0.45 instead of $0.41.
+
+- A description is an instruction, not documentation. With "leave empty, the system
+  fills it" removed from the table field, the model typed the table again; with
+  "investigations only" said once instead of twice, it filled the per-query list for
+  lookups, up to twelve entries.
+- Hiding a field from the JSON schema does not hide it from the model: ADK builds the
+  tool declaration from the fields of the class.
+- With both put back, a report still took one more model call than before.
+
+The possible saving was about $0.0002 per question; the change was reverted.
+
 Call by call now, input (of which cached) / output tokens:
 
 | Turn | Orchestrator | Analyst | Analyst | Analyst | Analyst | Analyst | Orchestrator |
@@ -104,10 +120,24 @@ That is the context isolation the two-agent split was chosen for (design.md §5.
 3. **Report length.** Output is half the cost of a report, and length is a user
    preference (`depth`).
 
-Production would run the analyst on Flash rather than Flash-Lite, at list prices several
-times higher (third-party trackers quote about $1.50 and $9.00 per million; check the
-official page). The same traffic would then cost a few thousand dollars a month, which
-is where item 1 pays for itself.
+## A larger model, measured
+
+The same suite was run on `gemini-3.8-flash` on 30 November
+([scorecard](../evals/results/2026-11-30_1100_gemini-3.8-flash.md)), at the prices
+found for it ($0.75 per million input tokens, $3.75 output, until 31 December; double
+after):
+
+| | Flash-Lite | 3.8 Flash |
+|---|---|---|
+| Whole pass | about $0.40 | $1.67 |
+| Lookup | $0.005–0.007, 6–7 s | $0.015–0.028, 25–43 s |
+| "Why" question | $0.013–0.015 | $0.058–0.071, 90–120 s |
+| Report | $0.014–0.016 | $0.080, about 105 s |
+| Thinking tokens | 0 | 184,808 (output: 87,621) |
+
+It follows the rules better, and it is four times the cost and five times the wait.
+The same traffic as above would cost about $2,500 a month now and twice that from
+January, which is where item 1 above pays for itself.
 
 ## The worst case is bounded
 
