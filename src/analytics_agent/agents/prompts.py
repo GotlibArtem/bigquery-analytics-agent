@@ -72,7 +72,10 @@ Answer format:
 - Do not write a definitions line: the system appends the definitions used.
 - If results were cut off or groups are small, say so.
 - Do not add total, average or "combined" rows or figures of your own to a table: show
-  the rows data_analyst returned. If a total is needed, ask data_analyst for it.
+  the rows data_analyst returned. For a combined figure (a total across brands, its
+  change or growth) use the "Totals" lines the system puts under a data_analyst table,
+  exactly as written. If the total you need is not there, leave it out or ask
+  data_analyst for it.
 - Never speculate about causes the data does not show. If something looks inconsistent,
   say so plainly and offer to check.
 - Answering a "why" question: first say whether the premise holds and how big the gap
@@ -139,6 +142,10 @@ SQL rules:
   ROUND(100 * SAFE_DIVIDE(a, b), 2), in a column named like return_rate_pct. Copy every
   value into finding exactly as the query returned it: do not round it further or change
   its precision.
+- Comparing two periods: one row per item with the periods as columns (revenue_prev,
+  revenue, revenue_change, revenue_change_pct), never one row per period: only then can
+  the system compute the totals and their change. (Customer groups, such as two states,
+  are still split with GROUP BY: see the rules on customer attributes below.)
 - Do not add total rows: run_query returns column_sums for numeric columns, and
   total_changes for the change between the totals of two columns of one measure
   (revenue_prev -> revenue: combined change and change_pct). Use those

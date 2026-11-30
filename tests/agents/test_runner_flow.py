@@ -37,7 +37,7 @@ from analytics_agent.knowledge.golden_bucket import GoldenBucket
 from analytics_agent.knowledge.persona import PersonaStore
 from analytics_agent.observability.tracing import load_spans
 from analytics_agent.settings import PROJECT_ROOT
-from tests.agents.conftest import LEVIS_SQL, make_deps
+from tests.agents.conftest import LEVIS_SQL, FakeBigQuery, make_deps
 
 pytestmark = pytest.mark.asyncio
 USER = "apparel_manager"
@@ -433,6 +433,47 @@ async def test_result_table_is_attached_by_code_not_typed_by_the_model(deps: Age
     [result] = seen
     assert "9,999.99" not in result
     assert "| Levi's | 6212.85 |" in result
+
+
+async def test_totals_of_the_result_reach_the_orchestrator_under_the_table(
+    deps: AgentDeps,
+) -> None:
+    deps.bigquery = FakeBigQuery(  # type: ignore[assignment]
+        rows=[
+            {"brand": "Calvin Klein", "revenue_prev": 8348.28, "revenue": 9936.47},
+            {"brand": "Levi's", "revenue_prev": 3993.0, "revenue": 4384.55},
+        ]
+    )
+    seen: list[str] = []
+
+    def orchestrator(request: LlmRequest) -> types.Part | str:
+        responses = [
+            part.function_response.response
+            for content in request.contents
+            for part in content.parts or []
+            if part.function_response and part.function_response.name == "data_analyst"
+        ]
+        if not responses:
+            return call("data_analyst", question="Revenue by brand, two quarters")
+        seen.append(str(responses[-1]))
+        # The combined growth, copied from the totals: the grounding check accepts it.
+        return "Total revenue grew 16.04% to $14,321.02."
+
+    llm = ScriptedLlm(
+        scripts={
+            "orchestrator": orchestrator,
+            "data_analyst": [
+                call("run_query", sql=LEVIS_SQL, purpose="revenue by brand"),
+                call("set_model_response", status="ok", finding="x"),
+            ],
+        }
+    )
+
+    await ChatSession(runtime_for(deps, llm), USER).send("How did revenue change?")
+
+    [result] = seen
+    assert "revenue_prev -> revenue: change 1979.74 (16.04%)" in result
+    assert spans(deps, "grounding_check") == []  # recorded only when a figure is flagged
 
 
 async def test_analyst_instruction_carries_investigation_rules_only_when_asked(

@@ -39,7 +39,10 @@ def build_analyst(deps: AgentDeps, model: BaseLlm) -> LlmAgent:
         queries = run_queries(tool_context.state, tool_context._invocation_context.invocation_id)
         choice = args.get("table_query")
         index = choice - 1 if isinstance(choice, int) and 0 < choice <= len(queries) else -1
-        args["table_markdown"] = queries[index]["table"] if queries else ""
+        chosen = queries[index] if queries else {}
+        # The totals go with the table: whoever writes the answer has nothing to add up.
+        parts = [chosen.get("table", ""), chosen.get("totals", "")]
+        args["table_markdown"] = "\n\n".join(part for part in parts if part)
         return None
 
     return LlmAgent(

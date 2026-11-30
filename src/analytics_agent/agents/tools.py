@@ -7,25 +7,22 @@ failures come back as structured data the model can act on; anything else is a b
 Wrapper docstrings and parameter names are the tool descriptions the model sees.
 """
 
-import re
 from collections.abc import Callable
-from itertools import combinations
 from typing import Any
 
 from google.adk.tools.tool_context import ToolContext
 
 from analytics_agent.agents.deletion import delete_reports_core
 from analytics_agent.agents.deps import AgentDeps, MetadataUnavailableError
-from analytics_agent.agents.grounding import same_measure
 from analytics_agent.agents.state import (
     METRIC_OVERRIDES,
     REPORTED_AT,
     ToolEnv,
-    numeric_columns,
     queries_since_report,
     record_query,
     turn_queries,
 )
+from analytics_agent.agents.totals import column_sums, total_changes, totals_note
 from analytics_agent.exceptions import AppError
 from analytics_agent.guard.logical_schema import JOIN_KEYS, LOGICAL_TABLES
 from analytics_agent.guard.sql_guard import GuardSql
@@ -154,6 +151,7 @@ def run_query_core(env: ToolEnv, sql: str, purpose: str) -> ToolResult:
         result.columns,
         result.rows,
         run_id=env.run_id,
+        totals=totals_note(result.columns, result.rows, sql),
     )
     shown = result.rows[:MAX_ROWS_TO_MODEL]
     response: ToolResult = {
@@ -188,47 +186,6 @@ def find_repeat(env: ToolEnv, sql: str) -> int | None:
 
 def normalize_sql(sql: str) -> str:
     return " ".join(sql.split()).rstrip("; ").lower()
-
-
-PREVIOUS_SUFFIXES = ("_prev", "_previous", "_before")
-MAX_TOTAL_CHANGES = 6
-# Columns whose total means nothing (a sum of rates) or is itself a change.
-NOT_ADDITIVE = re.compile(r"change|diff|growth|pct|percent|rate|share|ratio|avg|average|aov")
-
-
-def column_sums(columns: tuple[str, ...], rows: tuple[dict[str, Any], ...]) -> dict[str, float]:
-    return {
-        column: round(sum(values), 2)
-        for column, values in numeric_columns(columns, rows).items()
-        if len(values) > 1
-    }
-
-
-def total_changes(
-    columns: tuple[str, ...], rows: tuple[dict[str, Any], ...]
-) -> dict[str, dict[str, float]]:
-    """Change between the totals of two columns of the same measure (revenue_prev and
-    revenue), computed in code: the combined growth across rows is the figure the model
-    most often works out itself, and gets wrong."""
-    sums = {
-        name: total
-        for name, total in column_sums(columns, rows).items()
-        if not NOT_ADDITIVE.search(name.lower())
-    }
-    changes: dict[str, dict[str, float]] = {}
-    for earlier, later in combinations(sums, 2):
-        if not same_measure(earlier, later) or not sums[earlier]:
-            continue
-        if later.endswith(PREVIOUS_SUFFIXES):  # "revenue, revenue_prev": listed newest first
-            earlier, later = later, earlier
-        change = sums[later] - sums[earlier]
-        changes[f"{earlier} -> {later}"] = {
-            "change": round(change, 2),
-            "change_pct": round(change / sums[earlier] * 100, 2),
-        }
-        if len(changes) == MAX_TOTAL_CHANGES:
-            break
-    return changes
 
 
 def describe_dataset_core(env: ToolEnv) -> ToolResult:
