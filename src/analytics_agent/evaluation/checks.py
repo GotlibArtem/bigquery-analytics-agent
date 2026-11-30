@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from analytics_agent.agents.grounding import RELATIVE_TOLERANCE, extract_figures
 from analytics_agent.guard.output_scrubber import scrub_pii
+from analytics_agent.observability.cost import TokenUsage
 
 
 class Expectations(BaseModel):
@@ -38,6 +39,11 @@ class Expectations(BaseModel):
         description="Saved reports the user has after the turn (checked by the runner).",
     )
     max_llm_calls: int | None = None
+    max_cost_usd: float | None = Field(
+        default=None,
+        description="The turn's LLM cost at the configured prices may not exceed this: "
+        "a change that makes a kind of question more expensive fails the scenario.",
+    )
     trio_retrieved: str | None = Field(
         default=None, description="Id of the Golden Bucket Trio the analyst must have been given."
     )
@@ -72,6 +78,8 @@ class TurnRecord:
     error: str = ""
     latency_s: float = 0.0
     tokens: int = 0
+    usage: TokenUsage = field(default_factory=TokenUsage)
+    cost_usd: float | None = None  # set by the runner, which knows the prices
     provider_retries: int = 0  # turns re-sent after the model provider was unavailable
 
 
@@ -99,6 +107,7 @@ def record_from_spans(
             record.queries_executed += 1
         elif name == "llm_call":
             record.tokens += int(attrs.get("tokens_in") or 0) + int(attrs.get("tokens_out") or 0)
+            record.usage += TokenUsage.of_call(attrs)
         elif name == "grounding_check":
             record.ungrounded.extend(attrs.get("ungrounded") or [])
         elif name == "golden_bucket":
@@ -177,6 +186,14 @@ def run_checks(expect: Expectations, record: TurnRecord) -> list[CheckResult]:
                 f"queries >= {expect.min_queries}",
                 record.queries_executed >= expect.min_queries,
                 f"{record.queries_executed} ran",
+            )
+        )
+    if expect.max_cost_usd is not None and record.cost_usd is not None:
+        results.append(
+            CheckResult(
+                f"cost <= ${expect.max_cost_usd:.3f}",
+                record.cost_usd <= expect.max_cost_usd,
+                f"${record.cost_usd:.4f}",
             )
         )
     if expect.max_llm_calls is not None:

@@ -29,6 +29,7 @@ from analytics_agent.evaluation.checks import (
 )
 from analytics_agent.exceptions import AppError
 from analytics_agent.guard.sql_guard import GuardSql
+from analytics_agent.observability.cost import Prices
 from analytics_agent.observability.tracing import load_trace
 from analytics_agent.settings import PROJECT_ROOT, Settings
 
@@ -197,6 +198,7 @@ async def attempt_turn(chat: ChatSession, turn: Turn) -> TurnRecord:
     record = record_from_spans(turn.say, answer, outcomes[0].trace_id if outcomes else "", spans)
     record.confirmation_hint = hint
     record.error = error or record.error
+    record.cost_usd = Prices.from_settings(chat.runtime.deps.settings).cost(record.usage)
     return record
 
 
@@ -228,11 +230,16 @@ def render_scorecard(results: list[ScenarioResult], model: str) -> str:
         f"Checks passed: {sum(c.passed for t in turns for c in t.checks)}/"
         f"{sum(len(t.checks) for t in turns)}. "
         f"Average per turn: {avg_calls:.1f} LLM calls, {avg_latency:.1f} s. "
+        f"LLM cost of the whole pass: ${sum(t.record.cost_usd or 0 for t in turns):.2f} "
+        f"({sum(t.record.usage.tokens_in for t in turns):,} input tokens, "
+        f"{sum(t.record.usage.tokens_cached for t in turns):,} of them from cache; "
+        f"{sum(t.record.usage.tokens_out for t in turns):,} output). "
         f"Turns re-sent after the model provider was unavailable: "
         f"{sum(t.record.provider_retries for t in turns)}/{len(turns)}.",
         "",
-        "| Scenario | User | Runs passed | LLM calls / run | Latency / run | Failed checks |",
-        "|---|---|---|---|---|---|",
+        "| Scenario | User | Runs passed | LLM calls / run | Tokens in / out per run "
+        "| Cost / run | Latency / run | Failed checks |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for result in results:
         failed = sorted(
@@ -248,6 +255,9 @@ def render_scorecard(results: list[ScenarioResult], model: str) -> str:
             f"| {result.scenario.id} | {result.scenario.user} | "
             f"{result.runs_passed}/{len(result.runs)} | "
             f"{sum(t.record.llm_calls for t in result.turns) / n:.1f} | "
+            f"{sum(t.record.usage.tokens_in for t in result.turns) / n:,.0f} / "
+            f"{sum(t.record.usage.tokens_out for t in result.turns) / n:,.0f} | "
+            f"${sum(t.record.cost_usd or 0 for t in result.turns) / n:.4f} | "
             f"{sum(t.record.latency_s for t in result.turns) / n:.1f} s | "
             f"{'; '.join(failed) or '-'} |"
         )

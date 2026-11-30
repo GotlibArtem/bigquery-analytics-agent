@@ -88,3 +88,15 @@ def test_orders_and_average_order_value_share_the_revenue_exclusions(
     # 150 orders next to an AOV computed over 127 of them is how a report contradicts itself.
     assert "not Cancelled or Returned" in config.metrics["orders"].definition
     assert "NOT IN ('Cancelled', 'Returned')" in config.metrics["orders"].sql_hint
+
+
+def test_definitions_prompt_limits_sql_patterns_to_the_metrics_a_request_uses() -> None:
+    config = load_metrics_config(PROJECT_ROOT / "config" / "metrics.yaml")
+
+    lookup = definitions_prompt(config, {}, sql_for={"revenue"})
+    churn = definitions_prompt(config, {}, sql_for={"churn_rate"})
+
+    assert "- churn_rate: " in lookup  # still named, in one line
+    assert "SQL pattern" not in lookup
+    assert "SQL pattern" in churn
+    assert len(lookup) < len(definitions_prompt(config, {})) / 2

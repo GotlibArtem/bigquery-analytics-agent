@@ -26,6 +26,15 @@ def test_classify_daily_limit_tells_user_to_wait_or_configure() -> None:
     assert "daily request limit" in str(error)
 
 
+def test_classify_depleted_credits_is_a_setup_problem_not_a_bug() -> None:
+    exc = client_error(402, "Your prepayment credits are depleted.")
+
+    error = classify_turn_error(exc)
+
+    assert isinstance(error, ModelConfigError)
+    assert "no credit left" in str(error)
+
+
 def test_classify_rate_limit_suggests_retry_soon() -> None:
     error = classify_turn_error(client_error(429, "Too many requests per minute"))
 

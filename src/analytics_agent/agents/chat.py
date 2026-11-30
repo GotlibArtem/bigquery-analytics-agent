@@ -17,7 +17,7 @@ from google.adk.events.event import Event
 from google.genai import types
 
 from analytics_agent.agents.app import APP_NAME, AgentRuntime
-from analytics_agent.agents.errors import classify_turn_error, turn_error
+from analytics_agent.agents.errors import DailyBudgetError, classify_turn_error, turn_error
 from analytics_agent.agents.orchestrator import ORCHESTRATOR_NAME
 from analytics_agent.guard.output_scrubber import scrub_pii
 from analytics_agent.observability.tracing import redact
@@ -94,9 +94,19 @@ class ChatSession:
             parts.append(types.Part(function_response=reply))
         return await self.run(types.Content(role="user", parts=parts), on_progress)
 
+    def check_daily_budget(self) -> None:
+        """Refuse a new turn once the user's tokens for the day are spent: a cost limit
+        that holds whatever the model or the user does, checked before any model call."""
+        deps = self.runtime.deps
+        limit = deps.settings.daily_token_budget
+        if limit and deps.usage.used(self.user_id) >= limit:
+            logger.warning("daily_budget_exhausted", extra={"user_id": self.user_id})
+            raise DailyBudgetError(over_budget_message(limit))
+
     async def run(self, message: types.Content, on_progress: Progress | None = None) -> TurnOutcome:
         if not self.started:
             await self.start()
+        self.check_daily_budget()
         outcome = TurnOutcome()
         texts: list[str] = []
         runtime = self.runtime
@@ -150,6 +160,13 @@ class ChatSession:
             )
         outcome.text = scrubbed.text
         return outcome
+
+
+def over_budget_message(limit: int) -> str:
+    return (
+        f"You have used today's analysis budget ({limit:,} tokens). It resets at 00:00 UTC. "
+        "Saved reports are still available with /reports."
+    )
 
 
 def final_text(event: Event) -> list[str]:

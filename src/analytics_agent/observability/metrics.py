@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from analytics_agent.observability.cost import Prices, TokenUsage
 from analytics_agent.observability.tracing import load_spans
 
 
@@ -35,13 +36,16 @@ class AgentMetrics:
     latency_p50_s: float | None = None
     latency_p95_s: float | None = None
     tokens_per_question: float | None = None
+    cached_token_share: float | None = None  # of input tokens, served from the cache
+    cost_per_question_usd: float | None = None  # None when no prices were given
+    cost_total_usd: float | None = None
     llm_calls_per_question: float | None = None
     bq_bytes_total: int = 0
     avg_tool_calls_per_turn: float | None = None
     max_tool_calls_per_turn: int = 0
 
 
-def compute_metrics(path: Path) -> AgentMetrics:
+def compute_metrics(path: Path, prices: Prices | None = None) -> AgentMetrics:
     by_trace: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for span in load_spans(path):
         by_trace[span["trace_id"]].append(span)
@@ -53,7 +57,7 @@ def compute_metrics(path: Path) -> AgentMetrics:
     feedback: Counter[str] = Counter()
     latencies: list[float] = []
     tool_calls: list[int] = []
-    tokens = 0
+    usage = TokenUsage()
     successes = 0
     first_try_ok = 0
     had_failure = 0
@@ -98,9 +102,7 @@ def compute_metrics(path: Path) -> AgentMetrics:
         for span in spans:
             attributes = span["attributes"]
             if span["name"] == "llm_call":
-                tokens += int(attributes.get("tokens_in") or 0) + int(
-                    attributes.get("tokens_out") or 0
-                )
+                usage += TokenUsage.of_call(attributes)
                 metrics.fallback_activations += 1 if attributes.get("fallback") else 0
             elif span["name"] == "sql_guard" and attributes.get("decision") == "rejected":
                 rejections[attributes.get("code") or "unknown"] += 1
@@ -137,7 +139,11 @@ def compute_metrics(path: Path) -> AgentMetrics:
     }
     metrics.latency_p50_s = percentile(latencies, 0.50)
     metrics.latency_p95_s = percentile(latencies, 0.95)
-    metrics.tokens_per_question = ratio(tokens, metrics.questions)
+    metrics.tokens_per_question = ratio(usage.total, metrics.questions)
+    metrics.cached_token_share = ratio(usage.tokens_cached, usage.tokens_in)
+    if prices is not None:
+        metrics.cost_total_usd = prices.cost(usage)
+        metrics.cost_per_question_usd = ratio(metrics.cost_total_usd, metrics.questions)
     metrics.llm_calls_per_question = ratio(llm_calls, metrics.questions)
     metrics.avg_tool_calls_per_turn = ratio(sum(tool_calls), len(tool_calls))
     metrics.max_tool_calls_per_turn = max(tool_calls, default=0)

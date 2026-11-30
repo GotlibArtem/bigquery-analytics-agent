@@ -49,3 +49,14 @@ def test_successful_queries_do_not_consume_correction_budget(budget: TurnBudget)
 
     assert budget.admit(SQL_TOOL) is None
     assert budget.snapshot()["sql_failures"] == 0
+
+
+def test_admit_refuses_a_fourth_analysis_but_not_other_tools() -> None:
+    budget = TurnBudget(max_llm_calls=12, max_tool_calls=14, max_sql_failures=3)
+    for _ in range(3):
+        assert budget.admit("data_analyst") is None
+
+    refusal = budget.admit("data_analyst")
+
+    assert refusal is not None and "already used 3 analyses" in refusal
+    assert budget.admit("run_query") is None

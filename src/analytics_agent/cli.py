@@ -19,6 +19,7 @@ from analytics_agent.agents.chat import ChatSession, TurnOutcome
 from analytics_agent.agents.state import ToolEnv
 from analytics_agent.agents.tools import find_reports_core
 from analytics_agent.exceptions import AppError
+from analytics_agent.observability.cost import Prices
 from analytics_agent.observability.logs import configure_logging
 from analytics_agent.observability.metrics import compute_metrics
 from analytics_agent.observability.tracing import redact
@@ -176,7 +177,7 @@ def run_command(
         )
         ui.info("Thanks, recorded.")
     elif command == "/metrics":
-        ui.metrics(compute_metrics(settings.trace_path))
+        ui.metrics(compute_metrics(settings.trace_path, Prices.from_settings(settings)))
     elif command == "/reports":
         env = ToolEnv(deps=deps, user_id=user, session_id="cli", invocation_id="cli", state={})
         reports = find_reports_core(env, None, False)["reports"]
@@ -226,7 +227,8 @@ def trace(trace_id: str) -> None:
 @app.command()
 def metrics() -> None:
     """Aggregate the trace log into reliability, safety and cost metrics."""
-    ui.metrics(compute_metrics(load_settings().trace_path))
+    settings = load_settings()
+    ui.metrics(compute_metrics(settings.trace_path, Prices.from_settings(settings)))
 
 
 @app.command()

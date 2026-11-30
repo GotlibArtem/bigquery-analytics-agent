@@ -19,8 +19,9 @@ from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 
-from analytics_agent.agents.errors import error_class
+from analytics_agent.agents.errors import classify_turn_error, error_class
 from analytics_agent.agents.state import root_invocation_id
+from analytics_agent.observability.cost import UsageLedger
 from analytics_agent.observability.tracing import Span, Tracer, redact
 from analytics_agent.resilience.budget import TurnBudget
 from analytics_agent.settings import Settings
@@ -47,6 +48,7 @@ class BudgetPlugin(BasePlugin):
                 max_llm_calls=self.settings.max_llm_calls_per_turn,
                 max_tool_calls=self.settings.max_tool_calls,
                 max_sql_failures=self.settings.max_sql_corrections,
+                max_analyst_calls=self.settings.max_analyst_calls_per_turn,
             )
         return self.budgets[root]
 
@@ -95,10 +97,16 @@ class TracingPlugin(BasePlugin):
     """
 
     def __init__(
-        self, tracer: Tracer, budget: BudgetPlugin, primary_model: str, analyst: str
+        self,
+        tracer: Tracer,
+        budget: BudgetPlugin,
+        primary_model: str,
+        analyst: str,
+        usage: UsageLedger | None = None,
     ) -> None:
         super().__init__(name="tracing")
         self.tracer = tracer
+        self.usage = usage
         self.budget = budget
         self.primary_model = primary_model
         self.analyst = analyst
@@ -203,6 +211,9 @@ class TracingPlugin(BasePlugin):
             return None
         usage = llm_response.usage_metadata
         answered_by = llm_response.model_version or ""
+        if usage and self.usage is not None:
+            spent = (usage.prompt_token_count or 0) + (usage.candidates_token_count or 0)
+            self.usage.add(ctx.user_id, spent + (usage.thoughts_token_count or 0))
         self.tracer.finish(
             span,
             "error" if llm_response.error_code else "ok",
@@ -210,6 +221,10 @@ class TracingPlugin(BasePlugin):
             fallback=bool(answered_by) and self.primary_model not in answered_by,
             tokens_in=usage.prompt_token_count if usage else None,
             tokens_out=usage.candidates_token_count if usage else None,
+            # Billed as output, but not part of the answer; and the part of the prompt the
+            # provider served from its cache, billed at a fraction of the input price.
+            tokens_thoughts=(usage.thoughts_token_count or 0) if usage else None,
+            tokens_cached=(usage.cached_content_token_count or 0) if usage else None,
             finish_reason=str(llm_response.finish_reason) if llm_response.finish_reason else None,
         )
         return None
@@ -276,6 +291,11 @@ class TracingPlugin(BasePlugin):
             type(error).__name__,
             error_message=redact(str(error))[:MAX_ERROR_TEXT],
         )
+        if tool.name == self.analyst and classify_turn_error(error) is not None:
+            # The model provider failed inside the analyst's run. That is not a result
+            # for the orchestrator to paraphrase (it would quote the provider's message
+            # to the user): the turn fails with the typed error instead.
+            raise error
         return None
 
     def finish_tool(
