@@ -1,6 +1,6 @@
-# Client Clarifications (OpsFleet, Slack, 2026-11-23)
+# Client Clarifications (OpsFleet, 2026-11-23)
 
-Answers from Harry (PM) to the initial questions.
+Answers from the client to the initial questions.
 
 | # | Topic | Answer | Design impact |
 |---|---|---|---|

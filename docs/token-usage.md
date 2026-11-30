@@ -122,8 +122,8 @@ That is the context isolation the two-agent split was chosen for (design.md §5.
 
 ## A larger model, measured
 
-The same suite was run on `gemini-3.8-flash` on 30 November
-([scorecard](../evals/results/2026-11-30_1100_gemini-3.8-flash.md)), at the prices
+The same suite, 18 scenarios three times each, was run on `gemini-3.8-flash` on
+30 November, at the prices
 found for it ($0.75 per million input tokens, $3.75 output, until 31 December; double
 after):
 
@@ -135,7 +135,10 @@ after):
 | Report | $0.014–0.016 | $0.080, about 105 s |
 | Thinking tokens | 0 | 184,808 (output: 87,621) |
 
-It follows the rules better, and it is four times the cost and five times the wait.
+Two of its 54 runs failed on substance, both by taking one model call more than the
+scenario allows; the cost ceilings of the scenarios, set for Flash-Lite prices, are not
+counted. It follows the rules better, and it is four times the cost and five times the
+wait.
 The same traffic as above would cost about $2,500 a month now and twice that from
 January, which is where item 1 above pays for itself.
 

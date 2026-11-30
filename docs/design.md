@@ -13,18 +13,9 @@ The design rests on one principle: **the LLM reasons, deterministic code enforce
 
 The prompt is never a security boundary.
 
-| | Production design | Prototype (this repo) |
-|---|---|---|
-| Interface | Slack / web via Cloud Run gateway | CLI (Typer + Rich) |
-| Agent runtime | Vertex AI Agent Engine (ADK) | ADK `Runner`, local process |
-| LLM | Gemini on Vertex AI (Flash / Flash-Lite / Pro tiers) | Gemini Flash-Lite via AI Studio key; Vertex AI by config |
-| Data | BigQuery authorized views + row access policies | BigQuery public dataset + SQL guard rewrite |
-| App state | Firestore (reports, preferences, prompt registry, Trio vectors) | SQLite |
-| Golden Bucket | GCS + Firestore vector search + promotion pipeline | 7 Trios in YAML, lexical retrieval, given to both agents as playbooks |
-| Observability | OpenTelemetry → Cloud Trace, ADK BigQuery Agent Analytics, Cloud Monitoring | OTel-style spans → JSONL + `/trace` and `/metrics` CLI commands, structured log |
-| Quality | Eval suite in CI, canary releases, online judging | Unit, runner and BigQuery tests, plus behavioural evals against the real model with reference-query checks (§6.6) |
+What is built and what is design only is compared row by row in [§9](#9-prototype--production-delta).
 
-The prototype implements **Safety & PII, High-Stakes Oversight, Resilience and Observability** in full (as agreed with the client), plus the core chat and report capabilities and a behavioural eval suite. The other four requirements each have a small working version, so the design can be tried and not only read: a Golden Bucket of analyst Trios with retrieval (§6.1), per-user metric definitions and presentation preferences (§6.4), reference-query checks in the evals (§6.6) and a persona file that takes effect without a restart (§6.8). Their production machinery (the promotion pipeline, learning from behaviour, the LLM judge, the prompt registry and admin form) is design-only. Each requirement section below ends with an explicit **In the prototype** line.
+The prototype implements **Safety & PII, High-Stakes Oversight, Resilience and Observability** as agreed with the client, enforced in code, with one exception: off-topic and jailbreak screening is by instruction only (§6.2). It also has the core chat and report capabilities and a behavioural eval suite. The other four requirements each have a small working version, so the design can be tried and not only read: a Golden Bucket of analyst Trios with retrieval (§6.1), per-user metric definitions and presentation preferences (§6.4), reference-query checks in the evals (§6.6) and a persona file that takes effect without a restart (§6.8). Their production machinery (the promotion pipeline, learning from behaviour, the LLM judge, the prompt registry and admin form) is design-only. Each requirement section below ends with an explicit **In the prototype** line.
 
 The prototype keeps the production shape: one ADK `App` built once per process, identity taken from the invocation, and per-session and per-user data in ADK session state. The CLI is a thin client, the role a Slack or web adapter plays behind the gateway.
 
@@ -440,7 +431,7 @@ The guard rejects any agent reference to `_scoped_items` or to physical table na
 - off-topic handling via instructions, with no separate LLM classifier. This saves one LLM call per turn and does not weaken data safety, which is enforced by the guard;
 - an adversarial test suite for the guard, plus integration tests on real BigQuery that a manager's queries return only their brands and that small groups are never returned.
 
-**How the guard was hardened.** Several rounds of adversarial review found real bypasses, each now a test. On the SQL side: CTE names shadowing `INFORMATION_SCHEMA` views through forward references, calls to third-party UDFs, an empty default salt, whole-row values (`SELECT c FROM customers c`, `TO_JSON_STRING(row)`), `ARRAY_AGG(customer_key)`. The same reviews found the guard too strict where analysts need room: arrays of literal dates are allowed, and so is `STRING_AGG` over brand, category or department, but only in a `SELECT` that reads the `products` table and nothing else (the first version of that relaxation trusted column names, and a subquery could alias a customer's age as `brand`). On the privacy side the history is the paragraph above: enumerating forbidden shapes lost every round, and the rules were rebuilt around what a query about people may do. The lesson is in the design: a parser is one layer, and the authorized views, the dry-run backstop and the engine's threshold exist because the parser will have gaps.
+Every bypass found is kept as a test; where the guard was too strict for analysts it was relaxed narrowly (arrays of literal dates, `STRING_AGG` over brand or category in a `SELECT` that reads only `products`).
 
 Model Armor, DLP, authorized views and the engine-side aggregation threshold policy are production-only.
 
@@ -551,7 +542,7 @@ LLM calls are the scarce resource (latency, cost), so they are what the main bud
 | Turn deadline | Stopped; retry or narrow the question | `timeout` |
 | Anything else (a bug) | A generic message with the trace id; no internals | `bug` |
 
-The stack trace of a bug goes to the structured log, not to the terminal. Unexpected tool exceptions are turned into a tool error the model can explain (ADK `ReflectAndRetryToolPlugin`) instead of ending the turn. Start-up problems (missing salt, no Google Cloud login) produce a setup message rather than a traceback. This was not true of the first version: an invalid API key ended the session with a stack trace, which is the first thing a reviewer with a mistyped key would have seen.
+The stack trace of a bug goes to the structured log, not to the terminal. Unexpected tool exceptions are turned into a tool error the model can explain (ADK `ReflectAndRetryToolPlugin`) instead of ending the turn. Start-up problems (missing salt, no Google Cloud login) produce a setup message rather than a traceback.
 
 **Cost control:**
 - dry-run before every execution, `maximum_bytes_billed` on every job;
@@ -588,26 +579,18 @@ The suite runs in CI on every code, prompt or model change. Production adds cana
 
 **Correctness against reference queries.** A grounding check proves that a figure came from a query, not that it was the right query. So a scenario can carry `reference_sql`: a query we trust, written against the same logical tables. The runner executes it under the same user's scope, through the same guard, right after the turn, and every number it returns must appear in the answer at the precision shown. This is execution match (level 2) computed live, which is what makes it usable on a dataset that changes every day. Seven of the eighteen scenarios have one, including the churn rate, the revenue of both states in the "why" question and a metric override (where the reference applies the user's definition).
 
-The evals changed the product. Findings from the first runs, all fixed in code rather than by adding prompt text where possible:
+The evals changed the product. The most telling findings, fixed in code rather than by adding prompt text:
 
 | Finding | Fix |
 |---|---|
-| The model added up a total itself and got it wrong; another answer contained an invented difference | Derived figures are computed in SQL; totals are column sums computed by the query tool |
 | In a report the orchestrator worked out the combined growth of two brands itself, differently in each run (16.27%, 16.08%, 19.08% for 16.04%): it received the rows but not their totals | The totals of a result and the change between them are computed in code and placed under the table the orchestrator receives; a result cut by `LIMIT`, rates and customer counts get no total |
-| A truncated result led the model to invent an explanation ("items with no brand") | Top-N via `LIMIT`; instruction not to speculate beyond the data |
-| On Flash-Lite the analyst re-ran a query that had already worked | Identical queries in a turn are refused in code |
-| The model asked "shall I save that?" instead of saving a metric override | Instruction to save immediately; a trajectory check in the evals |
-| Asked for a report, the model saved it without being asked | Saving only on request, in the instruction and the tool description; an eval check that nothing is saved |
 | The delete preview written by the model could be lost before the approval | The approval prompt is rendered by the tool from the database |
 | Two analyst calls in one step overwrote each other's recorded queries, so real figures were flagged as unverified (found in review, visible in the eval traces) | One state key per query; a runner test with parallel calls |
 | "Why did our churn rate spike last month?" returned 0% for every month. The definition ("last purchase more than 90 days before the end of the period") can never be true for someone who bought in the period | Churn is now an event with a date: a customer churns on the day 90 days have passed since a purchase with none after it. The definition ships with a SQL pattern; the scenario checks the rate against a reference query |
 | "Why are users in Texas underspending?" was answered with one comparison table and "the data doesn't show why" | Investigation mode: the analyst sizes the gap and breaks it down in up to four queries; a Trio describes the approach; the eval requires at least two queries |
 | A report showed 150 orders next to an average order value computed over 127 of them: `orders` excluded cancelled orders, average order value excluded returned ones too | One set of exclusions for revenue, orders and average order value |
-| The report playbook listed three analyses and the orchestrator ran four or five analyst calls in a row, exhausting the budget (15 to 16 LLM calls) | The playbook asks for two; the instruction says to request a report's analyses in one step. Reports now take 6 to 8 calls |
-| For a brand outside the user's scope the answer said "we do not carry Columbia", and the analyst ran another query after the refusal | Instruction: say it is outside the user's access, do not look for a workaround; a refused analysis gets no definitions footer |
-| The model added a "Total" row with its own averages to a table | Instruction not to add rows of its own; the grounding check flags them when it happens |
 
-Scorecards with full transcripts are in `evals/results/`. The current numbers are in the [README](../README.md#tests-and-evals).
+The scorecard with full transcripts is in `evals/results/`. The current numbers are in the [README](../README.md#tests-and-evals).
 
 **Checking that a report answers the user's intent:**
 1. Before heavy analysis, the agent restates its interpretation of an ambiguous question, or asks one clarifying question.
@@ -811,15 +794,11 @@ Network: Agent Engine and the gateway sit inside a VPC Service Controls perimete
 | PII scrubber hits; dry-run backstop hits | 0 (any hit pages on-call: it means a layer above failed) |
 | Deletions without a recorded human approval | 0 |
 
-**Cost per question** (measured in the prototype on Flash-Lite; prices change, token counts are what to plan with):
+**Cost** (measured on Flash-Lite; the per-call tables, what was done to bring it down and what did not work are in [token-usage.md](token-usage.md)):
 
-| Turn | LLM calls | Input tokens | Output tokens | BigQuery scanned |
-|---|---|---|---|---|
-| Lookup | 4 | 11,000 to 14,000 | 400 to 1,200 | about 7 MB |
-| "Why" question | 7 | about 35,000, a third of it from cache | about 2,000 | 23 to 46 MB (4 queries, joins with customers) |
-| Report | 6 | 21,500 to 24,500 | about 3,000 | about 17 MB (2 queries) |
-
-Input tokens dominate: the instruction (schema, metric definitions, playbooks) is resent on each call. At the Flash-Lite list prices found in November 2026 a lookup costs about half a cent, a "why" question about 1.3 cents and a report about 1.5 cents; 200 executives at 20 turns a day come to roughly $620 a month on Flash-Lite. Three things brought it there from $820: the result table is attached by code instead of typed by the model, the analyst's instruction carries only what the request needs, and a report is held to two analyses. One thing did not work: the provider's automatic cache needs a repeated prefix of 4,096 tokens, the instructions are about 3,000, and making them longer to reach it raised the cost of a lookup by 45% in measurement. Production creates the cache explicitly instead, which is a deployment task. Cost is also bounded per user (a daily token budget) and watched in the evals (a cost ceiling per scenario). The call-by-call breakdown, the per-scenario table and the levers are in [token-usage.md](token-usage.md). For 200 executives asking 20 questions a working day, BigQuery scans on the order of 1 TB a month on this dataset, about the size of the on-demand free tier; on a real warehouse the secure views would be partitioned by date and the byte limit per query (2 GB) is the control. The costs that actually need watching are the offline ones on the Pro tier (the judge, Trio promotion), which is why they are sampled and batched.
+- a lookup is 4 model calls and about half a cent, a "why" question 7 calls and about 1.4 cents, a report 6 calls and about 1.5 cents; BigQuery scans 7 to 46 MB per question;
+- 200 executives at 20 turns a day come to roughly $620 a month; a larger model measured on the same suite costs four times as much and answers five times slower;
+- a turn is bounded at 12 model calls and three analyses, a user at a daily token budget (§6.5), so the worst case is known in advance.
 
 **Capacity.** Low concurrency by design (tens to hundreds of users). Agent Engine scales instances; the limits are Vertex AI throughput (provisioned throughput removes 429s under load) and BigQuery concurrent queries (not close at this volume). All per-turn state is keyed by invocation, so instances share nothing but the session store.
 
@@ -873,7 +852,7 @@ Setup instructions (both `uv` and `pip install -r requirements.txt`) and an exam
 - **The grounding check only knows this turn's queries.** A follow-up answer that restates a figure from an earlier turn is listed as unverified. Widening it to the session would hide stale numbers, so the false alarm is the safer failure.
 - **Only figures from queries are checked.** A fact that comes from another tool is not: in one manual run the answer to "what data do you have?" gave the last order date with the wrong year, and nothing flagged it. The date range would have to be rendered by code, as the definitions footer is.
 - **The model can still state a figure that is not in the results.** Arithmetic is kept in SQL and code, and the grounding check lists unverified figures in the answer, but it does not block them, and it cannot verify multi-step derivations (e.g. a sum over a subset of rows). Long reports with many derived figures are the most exposed; the report eval scenario shows occasional flags. Production options: regenerate on a flag, or the critic pass for long reports (§5.2).
-- **The SQL guard is an allow-list parser, and parsers have gaps.** Four rounds of review found real bypasses (§6.2). It must not be the only layer: the dry-run backstop exists in the prototype, and authorized views with row access policies are mandatory in production.
+- **The SQL guard is an allow-list parser, and parsers have gaps.** It must not be the only layer: the dry-run backstop exists in the prototype, and authorized views with row access policies are mandatory in production.
 - **Small groups and differencing.** The guard leaves out any group of fewer than k customers, but a threshold does not stop differencing: two allowed aggregates that differ by one customer (all of Ohio, and all of Ohio except 33-year-olds) reveal that customer by subtraction. Stopping that needs query auditing or noise (differential privacy) in the engine, which the prototype does not have. The group-size rules are a static analysis built on a parser: reviews kept finding bypasses until the rules were rebuilt (§6.2), and the prototype has no second layer behind them. In production the second layer is BigQuery's aggregation threshold policy on the views. Order ids and timestamps of in-scope orders remain visible, which is acceptable for a brand manager but is a linkage risk on public data (last item).
 - **Prototype shortcuts in the code.** Access scopes are read from `config/users.yaml` once and cached for the life of the process, so revoking a brand needs a restart (production reads them per request from the identity provider). The plugins reach into a few private ADK attributes (the invocation context of a callback, the parent invocation id) to tie the analyst's nested run to the user's turn; the dependency is pinned below ADK 2.16 for that reason. Shared lookups (data bounds, persona file) are cached without locks, which is safe for the single-user CLI and would need a lock or per-request loading behind a server.
 - **Model availability during testing.** Measured: 4 LLM calls per lookup, 7 per "why" question, 6 to 8 per report. About 3% of calls failed during load spikes and were reported as "try again"; Flash was too slow to be more than a fallback. Vertex AI is a configuration switch away (§7.2).
