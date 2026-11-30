@@ -29,7 +29,7 @@ groups are a static analysis of the SQL, which is strong but not a proof
 | 3 | High-stakes oversight | Delete pauses for a human Yes/No on the exact list; soft delete with `/undo` | [reports/services.py](src/analytics_agent/reports/services.py), [agents/tools.py](src/analytics_agent/agents/tools.py) | §6.3 |
 | 4 | Continuous improvement | Per-user metric definitions and presentation preferences that persist; `/good` and `/bad` feedback in the trace. Learning pipelines are design only | [knowledge/preferences.py](src/analytics_agent/knowledge/preferences.py), [semantic/metrics.py](src/analytics_agent/semantic/metrics.py) | §6.4 |
 | 5 | Resilience | Bounded SQL self-correction, per-turn budgets and deadline, retries, model fallback, circuit breaker, typed errors; the CLI never shows a traceback | [resilience/](src/analytics_agent/resilience/), [agents/plugins.py](src/analytics_agent/agents/plugins.py), [agents/errors.py](src/analytics_agent/agents/errors.py) | §6.5 |
-| 6 | Quality assurance | 462 unit and runner tests, 25 BigQuery integration tests, 18 behavioural eval scenarios that check figures against reference queries | [tests/](tests/), [evals/](evals/) | §6.6 |
+| 6 | Quality assurance | 468 unit and runner tests, 25 BigQuery integration tests, 18 behavioural eval scenarios that check figures against reference queries | [tests/](tests/), [evals/](evals/) | §6.6 |
 | 7 | Observability | One trace per turn with the question, every step, the SQL, the analyst's finding, the answer and any error; metrics; a structured log | [observability/](src/analytics_agent/observability/) | §6.7 |
 | 8 | Persona without redeploy | [config/persona.md](config/persona.md), re-read when it changes. Versioning and the admin form are design only | [knowledge/persona.py](src/analytics_agent/knowledge/persona.py) | §6.8 |
 
@@ -264,9 +264,11 @@ Answer shown to the user
 
 The agent wrote no brand filter: the guard rewrote `order_items` and `products` into CTEs
 filtered to this user's brands before the query ran. A failed turn shows its error class,
-type and message in the same place; the stack trace of an unexpected error is in
+type and message in the same place, and a query that BigQuery refused shows BigQuery's
+own reason on its span (the model gets a generic message, because the original can
+quote row values); the stack trace of an unexpected error is in
 `logs/agent.log`. `/metrics` aggregates the trace log into success rate, errors by class,
-SQL first-try and recovery rates, guard rejections, PII scrubber hits, confirmations,
+the share of questions with no failed query and the recovery rate, guard rejections, PII scrubber hits, confirmations,
 feedback, latency, LLM calls, tokens and LLM cost per question.
 
 ## Speed and limits: what to expect
@@ -316,7 +318,7 @@ Model names are configurable: `AGENT_MODEL`, `AGENT_FALLBACK_MODELS`.
 ## Tests and evals
 
 ```bash
-uv run pytest                    # 462 unit and runner-level tests, no network, no model calls
+uv run pytest                    # 468 unit and runner-level tests, no network, no model calls
 uv run pytest -m integration     # 25 tests against real BigQuery (needs ADC)
 uv run analytics-agent eval      # 18 behavioural scenarios against the real model
 uv run ruff check . && uv run mypy src
@@ -385,6 +387,29 @@ added the minimum group size to the query (3/3).
 One pass also showed the model calling the delete tool twelve times in a turn while the
 approval was pending. Nothing wrong was deleted, but the user would have been asked
 twelve times. The tool now accepts one deletion request per turn.
+
+## Adding a tool
+
+A tool is a function plus one line of registration; nothing else in the agent changes.
+
+1. Write the logic as `<name>_core(env: ToolEnv, ...) -> ToolResult` in
+   [agents/tools.py](src/analytics_agent/agents/tools.py) (or a module next to it, as
+   [agents/deletion.py](src/analytics_agent/agents/deletion.py) does). `ToolEnv` gives
+   it the dependencies, the session state and the user's identity, which comes from the
+   invocation and never from model arguments. Return expected failures as data
+   (`error_result(exc)`), so the model can act on them.
+2. Add a thin wrapper inside `build_orchestrator_tools` (or `build_analyst_tools`) and
+   put it in the returned list. Its docstring and parameter names are what the model
+   sees, so write them as instructions.
+3. If the tool changes or deletes something, ask for approval the way `delete_reports`
+   does (`tool_context.request_confirmation`): the prompt is rendered by code.
+4. Test the core function with a `ToolEnv` and no model (see
+   [tests/agents/test_tools.py](tests/agents/test_tools.py)), and add an eval scenario
+   with `tools_in_order` if the model has to learn when to call it.
+
+Tracing, the per-turn budgets and the error classes apply to every tool through the
+plugins, without registration. In production, tools owned by other teams would be
+attached as MCP servers instead (design.md §7.4).
 
 ## Project layout
 

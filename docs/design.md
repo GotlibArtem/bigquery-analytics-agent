@@ -28,6 +28,16 @@ The prototype implements **Safety & PII, High-Stakes Oversight, Resilience and O
 
 The prototype keeps the production shape: one ADK `App` built once per process, identity taken from the invocation, and per-session and per-user data in ADK session state. The CLI is a thin client, the role a Slack or web adapter plays behind the gateway.
 
+### If you have five minutes
+
+| To see | Read |
+|---|---|
+| The architecture in one picture | §2, the diagram |
+| How a brand manager is kept inside their brands, and PII out of answers | §6.2, the first table |
+| How a deletion is confirmed by a human | §6.3 |
+| What happens when the model or BigQuery fails | §6.5, the table of budgets |
+| What was measured (pass rates, cost, latency) and what is still weak | §6.5 "What testing taught us", §6.6 the table of eval findings, §7.7, §10 |
+
 ### Key assumptions
 
 Confirmed with the client (see [client-clarifications.md](client-clarifications.md)):
@@ -404,11 +414,11 @@ WITH
 | Joins | A `SELECT` that keeps per-person rows joins its customer and order sources on the customer key or the order id | Filtering one customer, joining other buyers through a product, and passing their key on as the one to count |
 | Set operations | `UNION` / `INTERSECT` / `EXCEPT` only combine aggregated results | Branches with different filters and a marker column |
 
-k is configuration (`min_group_size`, 5 in the prototype so a niche brand with about 20 buyers still gets breakdowns; 10 or more in production). The tool tells the model when small groups were left out, so the answer says so and totals are not presented as complete.
+k is configuration (`min_group_size`, 5 in the prototype so a niche brand with about 20 buyers still gets breakdowns; 10 or more in production). The answer says so in every case: when a query of the turn carried the condition, code appends the note to the answer unless the model already wrote it ([agents/answer.py](../src/analytics_agent/agents/answer.py)), so totals are not presented as complete.
 
 The price is paid by the analyst agent: "share of women per category" must be written with `GROUP BY category, gender`, not `COUNTIF(gender = 'F')`, and a cohort must be joined, not filtered with `IN (subquery)`. Each refusal carries the rewrite to use, and the analyst's instruction lists the rules. A median of an attribute is written as one indexed quantile (`APPROX_QUANTILES(age, 2)[OFFSET(1)]`); the whole array of quantiles is refused, because it is the values themselves. One thing stays out of reach: a group that an outer join leaves with fewer than k matching customers is dropped with the rest.
 
-**What this is and is not.** It is a static analysis of one query, built on a parser, with every bypass found in review kept as a unit test and the central ones run on real BigQuery (a handful of customers picked by attributes returns no rows; no returned group describes fewer than five). It is not a proof. The first versions were a list of forbidden query shapes, and each review found another shape: grouping by a near-unique column, a filter moved into `JOIN ... ON`, a `UNION` renaming the key, `UNPIVOT`, conditional aggregation, a padded join. That is the wrong side of the problem to enumerate, which is why the rules above constrain what a query about people may do instead. Two independent attempts against the rebuilt rules, about 45 new shapes each, found one hole each (the `WHERE ... IN` case and the join through a product in the table), both now closed. That two were found is the reason not to claim there are none left. So the guard is a strong first layer, and the claim stops there:
+**What this is and is not.** It is a static analysis of one query, built on a parser, with every bypass found in review kept as a unit test and the central ones run on real BigQuery (a handful of customers picked by attributes returns no rows; no returned group describes fewer than five). It is not a proof. Earlier versions listed forbidden query shapes and each review found another shape, which is why the rules above constrain what a query about people may do instead; two independent attempts against them, about 45 shapes each, still found one hole each (both closed, both in the table). So the guard is a strong first layer, and the claim stops there:
 
 - in production the same rule is enforced by the engine: the authorized views carry BigQuery's aggregation threshold policy on `customer_key`, so a query the parser misjudges still cannot return a small group;
 - differencing across several allowed queries is not stopped by any threshold (§10);
@@ -652,7 +662,7 @@ A trace has to show the whole exchange, not only the steps in between. The turn 
 | Category | Metrics |
 |---|---|
 | Reliability | Turn success rate; errors by class (`llm_error`, `bq_error`, `guard_reject`, `budget_exhausted`, `timeout`); fallback activations; circuit-breaker state |
-| Self-correction | SQL first-try success rate; retries per question; recovery rate; empty-result rate |
+| Self-correction | Share of questions with no failed query; retries per question; recovery rate; empty-result rate |
 | Quality | 👍/👎 ratio; rephrase rate; grounding-check failures; sampled judge score |
 | Safety | Input-guard blocks; out-of-scope refusals; scope-violation attempts; **PII scrubber hits (target: 0; any hit pages on-call)** |
 | Cost & latency | p50/p95 turn latency and time to first token; tokens per turn; LLM cost per turn; BigQuery bytes per turn; tool calls per turn (loop detection) |
@@ -797,7 +807,7 @@ Network: Agent Engine and the gateway sit inside a VPC Service Controls perimete
 | Turns that end in an answer (excluding refusals, which are correct answers) | 99% over 28 days |
 | Latency, lookup | p95 under 10 s |
 | Latency, "why" question or report | p95 under 45 s, with progress shown from the first second |
-| SQL right first time | 90% of questions with SQL |
+| Questions with no failed query | 90% of questions with SQL |
 | PII scrubber hits; dry-run backstop hits | 0 (any hit pages on-call: it means a layer above failed) |
 | Deletions without a recorded human approval | 0 |
 
@@ -861,6 +871,7 @@ Setup instructions (both `uv` and `pip install -r requirements.txt`) and an exam
 ## 10. Risks & open questions
 
 - **The grounding check only knows this turn's queries.** A follow-up answer that restates a figure from an earlier turn is listed as unverified. Widening it to the session would hide stale numbers, so the false alarm is the safer failure.
+- **Only figures from queries are checked.** A fact that comes from another tool is not: in one manual run the answer to "what data do you have?" gave the last order date with the wrong year, and nothing flagged it. The date range would have to be rendered by code, as the definitions footer is.
 - **The model can still state a figure that is not in the results.** Arithmetic is kept in SQL and code, and the grounding check lists unverified figures in the answer, but it does not block them, and it cannot verify multi-step derivations (e.g. a sum over a subset of rows). Long reports with many derived figures are the most exposed; the report eval scenario shows occasional flags. Production options: regenerate on a flag, or the critic pass for long reports (§5.2).
 - **The SQL guard is an allow-list parser, and parsers have gaps.** Four rounds of review found real bypasses (§6.2). It must not be the only layer: the dry-run backstop exists in the prototype, and authorized views with row access policies are mandatory in production.
 - **Small groups and differencing.** The guard leaves out any group of fewer than k customers, but a threshold does not stop differencing: two allowed aggregates that differ by one customer (all of Ohio, and all of Ohio except 33-year-olds) reveal that customer by subtraction. Stopping that needs query auditing or noise (differential privacy) in the engine, which the prototype does not have. The group-size rules are a static analysis built on a parser: reviews kept finding bypasses until the rules were rebuilt (§6.2), and the prototype has no second layer behind them. In production the second layer is BigQuery's aggregation threshold policy on the views. Order ids and timestamps of in-scope orders remain visible, which is acceptable for a brand manager but is a linkage risk on public data (last item).

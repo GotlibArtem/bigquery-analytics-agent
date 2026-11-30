@@ -27,6 +27,9 @@ from analytics_agent.agents.tools import (
     set_metric_definition_core,
     set_preference_core,
 )
+from analytics_agent.data.bq_client import QueryResult
+from analytics_agent.data.exceptions import QueryInvalidError
+from analytics_agent.guard.sql_guard import GuardedQuery
 from analytics_agent.observability.tracing import load_spans
 from tests.agents.conftest import LEVIS_SQL, FakeBigQuery
 
@@ -100,6 +103,27 @@ def test_run_query_empty_result_hints_to_check_filters(deps: AgentDeps) -> None:
 
     assert result["row_count"] == 0
     assert "Check the filters" in result["hint"]
+
+
+def test_run_query_failed_in_bigquery_keeps_the_reason_in_the_trace_not_in_the_reply(
+    deps: AgentDeps,
+) -> None:
+    class FailingBigQuery(FakeBigQuery):
+        def run(self, query: GuardedQuery, labels: dict[str, str]) -> QueryResult:
+            try:
+                raise ValueError("Bad double value: N/A; error in CAST at [3:7]")
+            except ValueError as exc:
+                raise QueryInvalidError("BigQuery rejected the query while running it.") from exc
+
+    deps.bigquery = FailingBigQuery()  # type: ignore[assignment]
+
+    result = run_query_core(env_for(deps), LEVIS_SQL, "revenue")
+
+    assert result["code"] == "QueryInvalidError"
+    assert "Bad double value" not in str(result)
+    [span] = [s for s in load_spans(deps.tracer.path) if s["name"] == "bigquery"]
+    assert span["status"] == "error"
+    assert span["attributes"]["reason"] == "Bad double value: N/A; error in CAST at [3:7]"
 
 
 def test_run_query_returns_change_between_totals_of_one_measure(deps: AgentDeps) -> None:

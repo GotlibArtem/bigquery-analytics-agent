@@ -74,7 +74,9 @@ def compute_metrics(path: Path, prices: Prices | None = None) -> AgentMetrics:
                 metrics.ungrounded_answers += 1
             elif span["name"] == "feedback":
                 feedback[span["attributes"].get("rating") or "unknown"] += 1
-            elif span["name"] == "golden_bucket":
+            elif span["name"] == "golden_bucket" and is_analyst(span):
+                # The orchestrator retrieves playbooks too, also on turns that never
+                # reach the analyst (a refusal, a deletion): those are not analyst runs.
                 metrics.answers_with_playbooks += 1
         # ADK resumes a confirmed tool call in the same invocation, so one trace can hold
         # the question turn and the confirmation turn.
@@ -117,7 +119,9 @@ def compute_metrics(path: Path, prices: Prices | None = None) -> AgentMetrics:
         attempts = sql_attempts(spans)
         if attempts:
             metrics.questions_with_sql += 1
-            first_try_ok += 1 if attempts[0] else 0
+            # Every query of the question, not only its first: a later one that failed
+            # and was rewritten is a self-correction too.
+            first_try_ok += 1 if all(attempts) else 0
             if not all(attempts):
                 had_failure += 1
                 recovered += 1 if attempts[-1] else 0
@@ -148,6 +152,10 @@ def compute_metrics(path: Path, prices: Prices | None = None) -> AgentMetrics:
     metrics.avg_tool_calls_per_turn = ratio(sum(tool_calls), len(tool_calls))
     metrics.max_tool_calls_per_turn = max(tool_calls, default=0)
     return metrics
+
+
+def is_analyst(span: dict[str, Any]) -> bool:
+    return bool(span["attributes"].get("agent") == "data_analyst")
 
 
 def sql_attempts(spans: list[dict[str, Any]]) -> list[bool]:
