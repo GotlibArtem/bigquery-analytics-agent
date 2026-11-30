@@ -128,7 +128,7 @@ def metrics(data: AgentMetrics) -> None:
         ("Reliability", "Errors by class", fmt(data.errors_by_class)),
         ("Reliability", "Fallback model used", str(data.fallback_activations)),
         ("Self-correction", "Questions with SQL", str(data.questions_with_sql)),
-        ("Self-correction", "SQL right first time", pct(data.sql_first_try_success_rate)),
+        ("Self-correction", "Questions with no failed query", pct(data.sql_first_try_success_rate)),
         ("Self-correction", "Recovered after a failed query", pct(data.sql_recovery_rate)),
         ("Self-correction", "Empty results", pct(data.empty_result_rate)),
         ("Quality", "Answers with ungrounded figures", str(data.ungrounded_answers)),

@@ -132,3 +132,36 @@ def test_tracer_writes_parented_spans_and_load_trace_orders_root_first(tmp_path:
     assert [s["name"] for s in spans] == ["turn", "tool:run_query"]
     assert spans[1]["parent_id"] == spans[0]["span_id"]
     assert spans[1]["duration_ms"] == 1500
+
+
+def test_compute_metrics_query_failed_after_a_good_one_is_not_right_first_time(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "traces.jsonl"
+    lines = [
+        span("t1", "bigquery", rows=3, bytes_processed=1),
+        span("t1", "bigquery", "error", code="QueryInvalidError"),
+        span("t1", "bigquery", rows=2, bytes_processed=1, job="second"),
+        turn("t1"),
+    ]
+    path.write_text("\n".join(lines) + "\n")
+
+    metrics = compute_metrics(path)
+
+    assert metrics.sql_first_try_success_rate == pytest.approx(0.0)
+    assert metrics.sql_recovery_rate == pytest.approx(1.0)
+
+
+def test_compute_metrics_playbooks_are_counted_for_analyst_runs_only(tmp_path: Path) -> None:
+    path = tmp_path / "traces.jsonl"
+    lines = [
+        # A deletion: the orchestrator's retrieval matched "report", no analysis ran.
+        span("t1", "golden_bucket", agent="orchestrator", trios=["quarterly_business_report"]),
+        turn("t1"),
+        span("t2", "golden_bucket", agent="orchestrator", trios=["revenue_change_drivers"]),
+        span("t2", "golden_bucket", agent="data_analyst", trios=["revenue_change_drivers"]),
+        turn("t2"),
+    ]
+    path.write_text("\n".join(lines) + "\n")
+
+    assert compute_metrics(path).answers_with_playbooks == 1

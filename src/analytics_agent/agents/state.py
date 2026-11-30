@@ -95,12 +95,14 @@ def record_query(
     rows: tuple[dict[str, Any], ...],
     run_id: str = "",
     totals: str = "",
+    min_group_size: int = 0,
 ) -> None:
     state[f"{QUERY_PREFIX}{call_id or uuid.uuid4().hex}"] = {
         "invocation_id": invocation_id,
         "run_id": run_id,
         "table": markdown_table(columns, rows),
         "totals": totals,
+        "min_group_size": min_group_size,
         "sql": sql,
         "purpose": purpose,
         "row_count": len(rows),

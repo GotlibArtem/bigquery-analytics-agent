@@ -132,7 +132,9 @@ def run_query_core(env: ToolEnv, sql: str, purpose: str) -> ToolResult:
             labels={"user_id": env.user_id, "trace_id": env.invocation_id},
         )
     except AppError as exc:
-        tracer.finish(span, "error", code=exc.code)
+        # The operator's trace keeps BigQuery's own words; the model gets exc's message,
+        # which for a run-time failure is generic (its text can quote row values).
+        tracer.finish(span, "error", code=exc.code, reason=redact(str(exc.__cause__ or exc)))
         return error_result(exc)
     tracer.finish(
         span,
@@ -152,6 +154,7 @@ def run_query_core(env: ToolEnv, sql: str, purpose: str) -> ToolResult:
         result.rows,
         run_id=env.run_id,
         totals=totals_note(result.columns, result.rows, sql),
+        min_group_size=guarded.min_group_size or 0,
     )
     shown = result.rows[:MAX_ROWS_TO_MODEL]
     response: ToolResult = {

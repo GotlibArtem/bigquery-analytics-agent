@@ -1,4 +1,5 @@
-"""Finalize the orchestrator's answer in code: PII scrub, grounding check, definitions.
+"""Finalize the orchestrator's answer in code: PII scrub, grounding check, the note on
+left-out small groups, definitions.
 
 The client requires every answer to state the metric definitions it used. The model is
 told not to write them; the footer is built here from metrics.yaml plus the user's
@@ -33,6 +34,13 @@ MODEL_DEFINITIONS_LINE = re.compile(
 )
 
 
+SMALL_GROUPS_NOTE = (
+    "_Groups of fewer than {k} customers are left out to protect individuals, so shares "
+    "and totals by customer attribute may not cover every customer._"
+)
+SMALL_GROUPS_MENTION = re.compile(r"fewer than \d+ customers", re.IGNORECASE)
+
+
 def finalize_answer(deps: AgentDeps, text: str, state: StateLike, invocation_id: str) -> str:
     scrubbed = scrub_pii(MODEL_DEFINITIONS_LINE.sub("", text).rstrip())
     body = scrubbed.text
@@ -57,6 +65,12 @@ def finalize_answer(deps: AgentDeps, text: str, state: StateLike, invocation_id:
             "\n\n_Not verified against the query results (calculated by the assistant, "
             f"please double-check): {', '.join(ungrounded[:MAX_FLAGGED_SHOWN])}._"
         )
+
+    # The analyst is asked to pass this on as a caveat and the orchestrator to repeat it;
+    # an answer about groups of people must say it whatever the two models did.
+    group_size = max((int(query.get("min_group_size") or 0) for query in queries), default=0)
+    if group_size and not SMALL_GROUPS_MENTION.search(body):
+        body += "\n\n" + SMALL_GROUPS_NOTE.format(k=group_size)
 
     used = definitions_used(state)
     if not used and queries:

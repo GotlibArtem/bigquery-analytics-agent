@@ -166,6 +166,7 @@ class BigQueryRunner:
         except gexc.BadRequest as exc:
             if "bytes billed" in str(exc):
                 raise
+            logger.warning("bigquery_query_failed_at_run_time", extra={"reason": str(exc)[:500]})
             raise QueryInvalidError(RUNTIME_ERROR_MESSAGE) from exc
         columns = tuple(field.name for field in rows.schema)
         records = [{key: to_jsonable(value) for key, value in row.items()} for row in rows]
