@@ -31,6 +31,7 @@ from analytics_agent.data.exceptions import (
 )
 from analytics_agent.exceptions import AppError
 from analytics_agent.guard.sql_guard import GuardedQuery
+from analytics_agent.observability.tracing import redact
 from analytics_agent.resilience.circuit_breaker import CircuitBreaker
 from analytics_agent.resilience.retry import RetryPolicy, call_with_retry
 from analytics_agent.settings import MIN_SALT_LENGTH, Settings
@@ -166,7 +167,7 @@ class BigQueryRunner:
         except gexc.BadRequest as exc:
             if "bytes billed" in str(exc):
                 raise
-            logger.warning("bigquery_query_failed_at_run_time", extra={"reason": str(exc)[:500]})
+            logger.warning("bigquery_query_failed_at_run_time", extra={"reason": redact(str(exc))})
             raise QueryInvalidError(RUNTIME_ERROR_MESSAGE) from exc
         columns = tuple(field.name for field in rows.schema)
         records = [{key: to_jsonable(value) for key, value in row.items()} for row in rows]
