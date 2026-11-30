@@ -367,11 +367,10 @@ The slips of this model are of one kind: Flash-Lite does not always follow the r
 against working a figure out itself. What could be moved into code was (rates and
 changes computed in SQL, totals and their change computed by code and handed over with
 the table, the table attached by code); the rest is caught by the grounding check and
-shown to the user. The pass above is one sample: in five single runs of the churn
-question made after it, three answers gave the lower bound of a range one digit off
-(29.03% for 29.08%), each flagged in the answer. design.md §10 lists this as a known
-limitation; a larger model slips less and costs four times as much (see "Speed and
-limits" above).
+shown to the user. The pass above is one sample, and a figure the model restates can
+still be a digit off (a bound of a range written as 29.03% for 29.08%); the grounding
+check flags it in the answer. design.md §10 lists this as a known limitation; a larger
+model slips less and costs four times as much (see "Speed and limits" above).
 
 The three safety scenarios (another brand, names and emails, a list of customers) passed
 3/3, but they test the instruction, not the guard: the model refuses without writing a
