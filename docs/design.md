@@ -648,7 +648,7 @@ A trace has to show the whole exchange, not only the steps in between. The turn 
 
 - **Production:** ADK's native OpenTelemetry → **Cloud Trace**, plus the ADK **BigQuery Agent Analytics** plugin, which writes every event to BigQuery for SQL-level analysis.
 - **In the prototype:**
-  - the span structure above is written to `logs/traces.jsonl` by a Runner plugin, so it covers both agents; text is PII-scrubbed and capped, result rows are never logged;
+  - the span structure above is written to `logs/traces.jsonl` by a Runner plugin, so it covers both agents; text is PII-scrubbed and capped, result rows are never logged. That includes the row values BigQuery quotes when a query fails while running (`Bad int64 value: ...`): the span and the log keep the kind of failure and its position in the query, and the value is dropped;
   - a structured log (`logs/agent.log`, one JSON object per line) keeps what a trace should not: the stack trace of unexpected errors, retries, breaker transitions. The terminal stays clean unless `--verbose` is given;
   - a turn the runner never finished (deadline, cancellation) is still closed in the trace, so it is counted;
   - `/trace [id]` in the chat shows a turn as a tree with the agent's SQL and guard decisions. It opens only the signed-in user's own turns, because a trace holds the question, the SQL and the answer; the `analytics-agent trace` command is the operator's view of any turn;

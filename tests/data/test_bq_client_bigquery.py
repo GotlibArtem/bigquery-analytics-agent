@@ -101,3 +101,23 @@ def test_run_unknown_column_returns_clean_fixable_error(manager_scope: AccessSco
     assert "revnue" in detail
     assert SOURCE_DATASET not in detail
     assert " at [" not in detail
+
+
+def test_run_failed_cast_of_customer_attributes_keeps_them_out_of_the_reason(
+    ceo_scope: AccessScope,
+) -> None:
+    # BigQuery answers "Bad int64 value: Acre|43|M|Search": one customer's attributes.
+    query = guard(
+        "SELECT COUNT(DISTINCT customer_key) AS customers FROM customers "
+        "WHERE CAST(CONCAT(state, '|', CAST(age AS STRING), '|', gender, '|', traffic_source) "
+        "AS INT64) > 0",
+        ceo_scope,
+    )
+
+    with pytest.raises(QueryInvalidError) as exc_info:
+        make_runner().run(query, labels={})
+
+    reason = exc_info.value.reason
+    assert reason.startswith("Bad int64 value")
+    assert reason.endswith("(the value BigQuery quoted is withheld)")
+    assert "|" not in reason + str(exc_info.value)

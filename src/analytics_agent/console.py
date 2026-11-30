@@ -22,6 +22,7 @@ SPAN_ATTRIBUTES = (
     "tokens_out",
     "decision",
     "code",
+    "reason",
     "tables",
     "rows",
     "bytes_processed",
